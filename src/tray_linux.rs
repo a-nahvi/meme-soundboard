@@ -89,7 +89,7 @@ impl ksni::Tray for IconMenu {
         let logo = crate::window_icon();
         let mut pixels = logo.rgba;
         // StatusNotifierItem expects channel order ARGB.
-        for pixel in pixels.chunks_exact_mut(4) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel.rotate_right(1);
         }
         vec![Icon {
