@@ -203,7 +203,7 @@ impl Meter {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Route {
     pub microphone: Option<String>,
     pub cable: Option<String>,
@@ -1033,17 +1033,35 @@ fn open_route(host: &cpal::Host, wanted: &Route, signals: &StreamSignals<'_>) ->
             Err(err) => report(Failure::VoiceOutput, "Can't open the virtual cable", err),
         }
     }
-    let mut headphones = None;
-    if let Some(device) = wanted.headphones.as_deref().and_then(find) {
-        match open_output(&device, None, true, preview_retire, signals, &failed) {
-            Ok((stream, queue)) => {
-                active.headphones = wanted.headphones.clone();
-                streams.push(stream);
-                headphones = Some(queue);
-            }
-            Err(err) => report(Failure::Headphones, "Can't open the headphone output", err),
+    let headphone_device = || -> Result<Option<Device>> {
+        let Some(id) = wanted.headphones.as_deref() else {
+            return Ok(None);
+        };
+        #[cfg(target_os = "linux")]
+        if game.is_some() && host.id() == cpal::HostId::PulseAudio {
+            // CPAL uses the same sync ID for playback streams on one PulseAudio connection.
+            // PulseAudio rejects that group when the streams target different sinks.
+            let monitor = cpal::host_from_id(cpal::HostId::PulseAudio)?;
+            return Ok(monitor.device_by_id(&id.parse()?));
         }
-    }
+        Ok(find(id))
+    };
+    let headphones = match headphone_device().and_then(|device| {
+        device
+            .map(|device| open_output(&device, None, true, preview_retire, signals, &failed))
+            .transpose()
+    }) {
+        Ok(Some((stream, queue))) => {
+            active.headphones = wanted.headphones.clone();
+            streams.push(stream);
+            Some(queue)
+        }
+        Ok(None) => None,
+        Err(err) => {
+            report(Failure::Headphones, "Can't open the headphone output", err);
+            None
+        }
+    };
     (
         Running {
             _streams: streams,
@@ -1562,6 +1580,21 @@ mod tests {
             meter: &meter,
             events: &events,
         };
+        #[cfg(target_os = "linux")]
+        {
+            let wanted = Route {
+                cable: Some(virtual_mic.output_id.clone()),
+                headphones: devices.default_headphones.clone(),
+                ..Route::default()
+            };
+            assert!(
+                wanted.headphones.is_some(),
+                "The test needs a separate headphone sink"
+            );
+            let (routes, active) = open_route(&host, &wanted, &signals);
+            assert_eq!(active, wanted, "Both output streams must open together");
+            drop(routes);
+        }
         let failed = Arc::new(AtomicBool::new(false));
         let (_capture_stream, mut capture) = open_input(&recording, &signals, &failed)?;
         let rate = capture.rate;
