@@ -116,7 +116,7 @@ pactl set-default-sink qa_speakers
 env -u DISPLAY WAYLAND_DEBUG=client "$exe" >"$logs/app.log" 2>&1 &
 soundboard=$!
 pids+=("$soundboard")
-wait_for grep -Eq 'xdg_surface@[0-9]+\.ack_configure' "$logs/app.log"
+wait_for grep -Eq 'xdg_surface[@#][0-9]+\.ack_configure' "$logs/app.log"
 wait_for test -s "$test_dir/tray"
 wait_for xdotool search --onlyvisible --name . >/dev/null
 desktop_window=$(xdotool search --onlyvisible --name . | head -n 1)
@@ -140,7 +140,7 @@ echo "The KDE portal registered the selected clip shortcut."
 
 # Close the toplevel from KWin and verify that the process and icon live on.
 xdotool key alt+F4
-wait_for grep -Eq 'xdg_toplevel@[0-9]+\.destroy' "$logs/app.log"
+wait_for grep -Eq 'xdg_toplevel[@#][0-9]+\.destroy' "$logs/app.log"
 kill -0 "$soundboard"
 service=$(cat "$test_dir/tray")
 gdbus introspect --session --dest "$service" --object-path /StatusNotifierItem >/dev/null

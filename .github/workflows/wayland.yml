@@ -23,9 +23,30 @@ jobs:
             "$kwin" xdg-desktop-portal-kde qt6-wayland weston xvfb xauth xdotool \
             libgl1-mesa-dri libegl-mesa0 libasound2-dev libxkbcommon-dev \
             python3-dbus python3-gi gir1.2-gtk-3.0 pulseaudio pulseaudio-utils \
-            scrot tesseract-ocr tesseract-ocr-eng
+            scrot tesseract-ocr tesseract-ocr-eng \
+            qml6-module-org-kde-kcmutils qml6-module-org-kde-kirigami \
+            qml6-module-org-kde-kquickcontrols qml6-module-org-kde-desktop \
+            qml6-module-qtquick-controls qml6-module-qtquick-layouts \
+            qml6-module-qtquick-templates qml6-module-qtquick-window \
+            qml6-module-qtqml-workerscript
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: wayland-cache
+        with:
+          key: wayland-ubuntu-26.04-${{ hashFiles('Cargo.lock') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/debug
       - name: Build Soundboard
         run: cargo +stable build --locked
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: steps.wayland-cache.outputs.cache-hit != 'true'
+        with:
+          key: wayland-ubuntu-26.04-${{ hashFiles('Cargo.lock') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/debug
       - name: Test global shortcuts with the window in the tray
         run: |
           mkdir -p "$RUNNER_TEMP/soundboard-wayland"
