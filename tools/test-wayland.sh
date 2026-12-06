@@ -16,11 +16,14 @@ export LIBGL_ALWAYS_SOFTWARE=1
 export WAYLAND_DISPLAY=soundboard-qa
 export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
 export QT_LOGGING_RULES='xdp-kde-GlobalShortcuts.debug=true'
+export PULSE_COOKIE="$XDG_CONFIG_HOME/pulse/cookie"
 install_dir="$XDG_DATA_HOME/meme-soundboard"
 exe="$install_dir/meme-soundboard"
 data="$install_dir/data"
 mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/xdg-desktop-portal" "$XDG_DATA_HOME/applications" "$data/clips"
 chmod 700 "$XDG_RUNTIME_DIR"
+mkdir -p "$XDG_CONFIG_HOME/pulse"
+(umask 077; head -c 256 /dev/urandom > "$PULSE_COOKIE")
 printf '[preferred]\ndefault=kde\n' >"$XDG_CONFIG_HOME/xdg-desktop-portal/portals.conf"
 cp "$app" "$exe"
 cat > "$XDG_DATA_HOME/applications/io.github.a_nahvi.MemeSoundboard.desktop" <<EOF
@@ -106,7 +109,7 @@ python3 "$tools/wayland-test-desktop.py" tray "$test_dir/tray" >"$logs/tray.log"
 pids+=("$!")
 wait_for test -f "$test_dir/tray.ready"
 
-pulseaudio --daemonize=no --exit-idle-time=-1 -n -L 'module-native-protocol-unix auth-anonymous=1' \
+pulseaudio --daemonize=no --disable-shm=true --exit-idle-time=-1 -n -L 'module-native-protocol-unix' \
     >"$logs/pulse.log" 2>&1 &
 pids+=("$!")
 wait_for pactl info >/dev/null 2>&1
@@ -118,8 +121,9 @@ soundboard=$!
 pids+=("$soundboard")
 wait_for grep -Eq 'xdg_surface[@#][0-9]+\.ack_configure' "$logs/app.log"
 wait_for test -s "$test_dir/tray"
-wait_for xdotool search --onlyvisible --name . >/dev/null
-desktop_window=$(xdotool search --onlyvisible --name . | head -n 1)
+xdotool mousemove 550 350
+desktop_window=$(xdotool getmouselocation --shell | sed -n 's/^WINDOW=//p')
+test -n "$desktop_window"
 xdotool windowfocus --sync "$desktop_window"
 grep -m 1 'set_app_id("io.github.a_nahvi.MemeSoundboard")' "$logs/app.log"
 echo "Soundboard created a native Wayland toplevel."
@@ -128,7 +132,7 @@ for _ in $(seq 1 24); do
     if grep -Fq 'Wayland global shortcuts active: 1' "$data/soundboard.log" 2>/dev/null; then break; fi
     scrot -o "$logs/approval.png"
     tesseract "$logs/approval.png" stdout --psm 11 tsv 2>/dev/null > "$logs/approval.tsv"
-    button=$(awk -F '\t' '$12 ~ /^(OK|Allow)$/ {print $7+int($9/2), $8+int($10/2); exit}' "$logs/approval.tsv")
+    button=$(awk -F '\t' 'toupper($12) ~ /^(OK|ALLOW)$/ {print $7+int($9/2), $8+int($10/2); exit}' "$logs/approval.tsv")
     if [[ -n "$button" ]] && grep -iq 'Shortcuts' "$logs/approval.tsv"; then
         read -r x y <<< "$button"
         xdotool mousemove "$x" "$y" click 1
@@ -150,6 +154,9 @@ env -u DISPLAY GDK_BACKEND=wayland python3 "$tools/wayland-test-desktop.py" focu
 pids+=("$!")
 wait_for grep -qx in "$test_dir/focus"
 echo "Another native Wayland application has keyboard focus."
+pactl list short sink-inputs >"$logs/sink-inputs.log"
+gdbus monitor --session --dest org.freedesktop.portal.Desktop >"$logs/activation.log" 2>&1 &
+pids+=("$!")
 
 timeout 7s parec --latency-msec=30 -d qa_speakers.monitor --raw --format=s16le --rate=48000 --channels=1 > "$test_dir/recording.raw" &
 capture=$!
