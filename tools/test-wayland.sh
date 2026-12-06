@@ -19,8 +19,9 @@ export QT_LOGGING_RULES='xdp-kde-GlobalShortcuts.debug=true'
 install_dir="$XDG_DATA_HOME/meme-soundboard"
 exe="$install_dir/meme-soundboard"
 data="$install_dir/data"
-mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME/applications" "$data/clips"
+mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/xdg-desktop-portal" "$XDG_DATA_HOME/applications" "$data/clips"
 chmod 700 "$XDG_RUNTIME_DIR"
+printf '[preferred]\ndefault=kde\n' >"$XDG_CONFIG_HOME/xdg-desktop-portal/portals.conf"
 cp "$app" "$exe"
 cat > "$XDG_DATA_HOME/applications/io.github.a_nahvi.MemeSoundboard.desktop" <<EOF
 [Desktop Entry]
@@ -51,7 +52,8 @@ finish() {
     local status=$?
     if ((status != 0)); then
         scrot -o "$logs/failure.png" || true
-        tail -n 25 "$logs/kwin.log" "$logs/portal.log" "$data/soundboard.log" 2>/dev/null || true
+        tail -n 25 "$logs/kwin.log" "$logs/portal.log" "$logs/kde-portal.log" \
+            "$data/soundboard.log" 2>/dev/null || true
     fi
     cp "$data/soundboard.log" "$logs/soundboard.log" 2>/dev/null || true
     if ((${#pids[@]})); then
@@ -84,11 +86,14 @@ wait_for test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
 
 dbus-update-activation-environment XDG_RUNTIME_DIR XDG_CONFIG_HOME XDG_DATA_HOME \
   XDG_CURRENT_DESKTOP XDG_SESSION_TYPE WAYLAND_DISPLAY QT_QPA_PLATFORM QT_LOGGING_RULES
-portal=$(find /usr/lib -type f -name xdg-desktop-portal -print -quit)
+kde_portal=$(find /usr/libexec /usr/lib -type f -name xdg-desktop-portal-kde -print -quit)
+portal=$(find /usr/libexec /usr/lib -type f -name xdg-desktop-portal -print -quit)
+"$kde_portal" >"$logs/kde-portal.log" 2>&1 &
+pids+=("$!")
+gdbus wait --session --timeout 15 org.freedesktop.impl.portal.desktop.kde
 "$portal" --replace --verbose >"$logs/portal.log" 2>&1 &
 pids+=("$!")
-wait_for gdbus introspect --session --dest org.freedesktop.portal.Desktop \
-    --object-path /org/freedesktop/portal/desktop >/dev/null
+gdbus wait --session --timeout 15 org.freedesktop.portal.Desktop
 gdbus introspect --session --dest org.freedesktop.portal.Desktop \
     --object-path /org/freedesktop/portal/desktop | grep 'interface org.freedesktop.portal.GlobalShortcuts'
 
