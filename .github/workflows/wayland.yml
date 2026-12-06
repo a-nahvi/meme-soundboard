@@ -20,7 +20,7 @@ jobs:
           kwin=kwin-wayland
           if ! apt-cache show "$kwin" 2>/dev/null | grep '^Package:' >/dev/null; then kwin=kwin; fi
           sudo apt-get install -y --no-install-recommends \
-            "$kwin" xdg-desktop-portal-kde qt6-wayland weston xvfb xauth xdotool \
+            "$kwin" xdg-desktop-portal-kde qt6-wayland weston xvfb xauth xdotool x11-utils \
             libgl1-mesa-dri libegl-mesa0 libasound2-dev libxkbcommon-dev \
             python3-dbus python3-gi gir1.2-gtk-3.0 pulseaudio pulseaudio-utils \
             scrot tesseract-ocr tesseract-ocr-eng \
@@ -48,6 +48,7 @@ jobs:
             ~/.cargo/git
             target/debug
       - name: Test global shortcuts with the window in the tray
+        timeout-minutes: 3
         run: |
           mkdir -p "$RUNNER_TEMP/soundboard-wayland"
           dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24' \

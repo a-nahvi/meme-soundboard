@@ -121,10 +121,10 @@ soundboard=$!
 pids+=("$soundboard")
 wait_for grep -Eq 'xdg_surface[@#][0-9]+\.ack_configure' "$logs/app.log"
 wait_for test -s "$test_dir/tray"
-xdotool mousemove 550 350
-desktop_window=$(xdotool getmouselocation --shell | sed -n 's/^WINDOW=//p')
+desktop_window=$(xwininfo -root -children | awk '$1 ~ /^0x/ && /1200x830/ {print $1; exit}')
 test -n "$desktop_window"
-xdotool windowfocus --sync "$desktop_window"
+timeout 3s xdotool windowfocus "$desktop_window"
+echo "Sent keyboard focus to the nested compositor window $desktop_window."
 grep -m 1 'set_app_id("io.github.a_nahvi.MemeSoundboard")' "$logs/app.log"
 echo "Soundboard created a native Wayland toplevel."
 
@@ -147,7 +147,7 @@ xdotool key alt+F4
 wait_for grep -Eq 'xdg_toplevel[@#][0-9]+\.destroy' "$logs/app.log"
 kill -0 "$soundboard"
 service=$(cat "$test_dir/tray")
-gdbus introspect --session --dest "$service" --object-path /StatusNotifierItem >/dev/null
+timeout 5s gdbus introspect --session --dest "$service" --object-path /StatusNotifierItem >/dev/null
 
 env -u DISPLAY GDK_BACKEND=wayland python3 "$tools/wayland-test-desktop.py" focus "$test_dir/focus" \
   >"$logs/focus.log" 2>&1 &
@@ -176,7 +176,7 @@ assert audible > 10000, f"Hotkey did not play the clip ({audible} audible sample
 print(f"Pressed Ctrl+Alt+7 with Soundboard in the tray and another app focused ({audible} audible samples).")
 PY
 
-gdbus call --session --dest "$service" --object-path /StatusNotifierItem \
+timeout 5s gdbus call --session --dest "$service" --object-path /StatusNotifierItem \
   --method org.kde.StatusNotifierItem.Activate 0 0
 reopened() {
     [[ $(grep -c 'set_app_id("io.github.a_nahvi.MemeSoundboard")' "$logs/app.log") -ge 2 ]]
