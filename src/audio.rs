@@ -1550,7 +1550,11 @@ mod tests {
     )]
     fn soundboard_microphone_delivers_both_signals_to_capture() -> Result<()> {
         #[cfg(target_os = "linux")]
-        crate::linux_audio::prepare_microphone()?;
+        {
+            println!("Creating the Linux virtual microphone");
+            crate::linux_audio::prepare_microphone()?;
+        }
+        println!("Enumerating the playback and capture devices");
         let host = cpal::default_host();
         let devices = enumerate(&host);
         let virtual_mic = devices.soundboard_microphone.as_ref().context(
@@ -1582,6 +1586,7 @@ mod tests {
         };
         #[cfg(target_os = "linux")]
         {
+            println!("Opening the voice output and a separate headphone output");
             let wanted = Route {
                 cable: Some(virtual_mic.output_id.clone()),
                 headphones: devices.default_headphones.clone(),
@@ -1595,6 +1600,7 @@ mod tests {
             assert_eq!(active, wanted, "Both output streams must open together");
             drop(routes);
         }
+        println!("Opening virtual microphone capture");
         let failed = Arc::new(AtomicBool::new(false));
         let (_capture_stream, mut capture) = open_input(&recording, &signals, &failed)?;
         let rate = capture.rate;

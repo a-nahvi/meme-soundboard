@@ -1,5 +1,9 @@
-use anyhow::{Context, Result, ensure};
-use std::process::Command;
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 
 pub const SINK: &str = "meme_soundboard_mix";
 pub const SOURCE: &str = "meme_soundboard_microphone";
@@ -46,9 +50,25 @@ fn exists(kind: &str, name: &str) -> Result<bool> {
 }
 
 fn pactl(args: &[&str]) -> Result<String> {
-    let output = Command::new("pactl").args(args).output().context(
-        "Install pactl and start PipeWire-Pulse or PulseAudio to create the microphone.",
-    )?;
+    let mut command = Command::new("pactl")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context(
+            "Install pactl and start PipeWire-Pulse or PulseAudio to create the microphone.",
+        )?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while command.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            let _ = command.kill();
+            let _ = command.wait();
+            bail!("The audio server did not respond while setting up Soundboard Microphone.");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let output = command.wait_with_output()?;
     ensure!(
         output.status.success(),
         "Couldn't set up Soundboard Microphone. {}",

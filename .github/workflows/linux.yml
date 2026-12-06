@@ -12,7 +12,7 @@ permissions:
 jobs:
   linux:
     name: Lint and test
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -29,6 +29,7 @@ jobs:
       - name: Run tests
         run: cargo +stable test --locked
       - name: Test the PipeWire virtual microphone
+        timeout-minutes: 2
         run: |
           dbus-run-session -- bash -euo pipefail <<'SH'
           export XDG_RUNTIME_DIR=$(mktemp -d)
@@ -41,11 +42,15 @@ jobs:
           audio=$!
           trap 'kill "$graph" "$session" "$audio" 2>/dev/null || true' EXIT
           for attempt in $(seq 1 50); do
-              if pactl info >/dev/null 2>&1; then break; fi
+              if timeout 2s pactl info >/dev/null 2>&1; then break; fi
               sleep .2
           done
           pactl info
-          pactl load-module module-null-sink sink_name=soundboard_qa_speakers
-          pactl set-default-sink soundboard_qa_speakers
-          cargo +stable test --locked soundboard_microphone_delivers_both_signals_to_capture -- --ignored --nocapture
+          timeout 8s pactl load-module module-null-sink sink_name=soundboard_qa_speakers
+          for attempt in $(seq 1 30); do
+              if timeout 2s pactl set-default-sink soundboard_qa_speakers; then break; fi
+              sleep .2
+          done
+          timeout 8s pactl get-default-sink | grep -Fx soundboard_qa_speakers
+          timeout 45s cargo +stable test --locked soundboard_microphone_delivers_both_signals_to_capture -- --ignored --nocapture
           SH
