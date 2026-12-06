@@ -1,0 +1,29 @@
+name: Native Wayland checks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wayland:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install a nested KWin Wayland desktop
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            kwin-wayland xdg-desktop-portal-kde qtwayland5 xvfb xauth xdotool \
+            libgl1-mesa-dri libegl-mesa0 python3-dbus python3-gi curl
+      - name: Test the currently published application
+        run: |
+          mkdir -p "$RUNNER_TEMP/soundboard-baseline"
+          curl -fsSL "https://github.com/${{ github.repository }}/releases/download/v0.5.0/meme-soundboard-linux-x64.tar.gz" |
+            tar -xz -C "$RUNNER_TEMP/soundboard-baseline"
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24' \
+            bash tools/test-wayland.sh "$RUNNER_TEMP/soundboard-baseline/meme-soundboard"
