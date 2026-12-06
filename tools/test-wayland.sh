@@ -71,7 +71,8 @@ wait_for() {
     return 1
 }
 
-if env QT_QPA_PLATFORM=offscreen kwin_wayland --help 2>&1 | grep -- '--x11-display' >/dev/null; then
+if env DBUS_SESSION_BUS_ADDRESS="unix:path=$test_dir/no-bus" QT_QPA_PLATFORM=offscreen \
+    kwin_wayland --help 2>&1 | grep -- '--x11-display' >/dev/null; then
     backend=(--x11-display "$DISPLAY" --width 1200 --height 830)
 else
     weston --backend=x11-backend.so --socket=outer-qa --width=1200 --height=830 --scale=1 \
@@ -94,8 +95,12 @@ gdbus wait --session --timeout 15 org.freedesktop.impl.portal.desktop.kde
 "$portal" --replace --verbose >"$logs/portal.log" 2>&1 &
 pids+=("$!")
 gdbus wait --session --timeout 15 org.freedesktop.portal.Desktop
-gdbus introspect --session --dest org.freedesktop.portal.Desktop \
-    --object-path /org/freedesktop/portal/desktop | grep 'interface org.freedesktop.portal.GlobalShortcuts'
+portal_ready() {
+    gdbus introspect --session --dest org.freedesktop.portal.Desktop \
+        --object-path /org/freedesktop/portal/desktop >"$logs/portals.txt" &&
+        grep -F 'interface org.freedesktop.portal.GlobalShortcuts' "$logs/portals.txt"
+}
+wait_for portal_ready
 
 python3 "$tools/wayland-test-desktop.py" tray "$test_dir/tray" >"$logs/tray.log" 2>&1 &
 pids+=("$!")
