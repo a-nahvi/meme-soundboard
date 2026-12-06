@@ -155,6 +155,47 @@ impl ShortcutDialog {
 }
 
 impl App {
+    #[cfg(target_os = "linux")]
+    pub(super) fn play_focused_shortcut(&self, ctx: &egui::Context) {
+        let Some(shortcuts) = &self.shortcuts else {
+            return;
+        };
+        if !shortcuts.focused_only()
+            || ctx.egui_wants_keyboard_input()
+            || self.shortcut_dialog.is_some()
+            || self.clip_details.is_some()
+            || self.trim_dialog.is_some()
+            || !ctx.input(|input| input.focused)
+        {
+            return;
+        }
+        // Release the egui input lock before the shortcut sends an event and requests a repaint.
+        let pressed = ctx.input(|input| {
+            input.events.iter().find_map(|event| {
+                let Event::Key {
+                    key,
+                    physical_key,
+                    modifiers,
+                    pressed: true,
+                    repeat: false,
+                } = event
+                else {
+                    return None;
+                };
+                let shortcut = chord_for(*key, *modifiers)
+                    .or_else(|| physical_key.and_then(|key| chord_for(key, *modifiers)))?;
+                Some((*key, *modifiers, shortcut))
+            })
+        });
+        if let Some((key, modifiers, shortcut)) = pressed
+            && shortcuts.activate_focused(&shortcut)
+        {
+            ctx.input_mut(|input| {
+                input.consume_key(modifiers, key);
+            });
+        }
+    }
+
     pub(super) fn show_shortcut_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.shortcut_dialog.take() else {
             return;

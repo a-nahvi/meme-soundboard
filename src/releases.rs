@@ -1,27 +1,34 @@
 use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+#[cfg(windows)]
 use std::{
     ffi::OsString,
-    fs::{self, File, OpenOptions},
-    io::Read,
     os::windows::{ffi::OsStringExt, process::CommandExt},
+};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    ptr::{null, null_mut},
     time::{SystemTime, UNIX_EPOCH},
 };
-use windows_sys::Win32::{
-    Security::Cryptography::{
-        BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCryptCreateHash, BCryptDestroyHash,
-        BCryptFinishHash, BCryptHashData,
-    },
-    System::{SystemInformation::GetSystemDirectoryW, Threading::CREATE_NO_WINDOW},
+#[cfg(windows)]
+use windows_sys::Win32::System::{
+    SystemInformation::GetSystemDirectoryW, Threading::CREATE_NO_WINDOW,
 };
 
-const INSTALLER: &str = "MemeSoundboard-Setup-x64.exe";
+#[cfg(windows)]
+const PACKAGE: &str = "MemeSoundboard-Setup-x64.exe";
+#[cfg(windows)]
 const MANIFEST: &str = "meme-soundboard-update.json";
+#[cfg(target_os = "linux")]
+const PACKAGE: &str = "meme-soundboard-linux-x64.tar.gz";
+#[cfg(target_os = "linux")]
+const MANIFEST: &str = "meme-soundboard-linux-update.json";
 const MANIFEST_LIMIT: u64 = 16 * 1024;
+const PACKAGE_LIMIT: u64 = 128 * 1024 * 1024;
 pub const REPOSITORY: &str = env!("MEME_SOUNDBOARD_GITHUB_REPOSITORY");
 pub const INSTALLED_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -57,12 +64,12 @@ fn update_from_manifest(bytes: &[u8], installed: &Version) -> Result<Option<Avai
         return Ok(None);
     }
     ensure!(
-        manifest.size != 0,
-        "The installer size in the update information is invalid."
+        (1..=PACKAGE_LIMIT).contains(&manifest.size),
+        "The package size in the update information is invalid."
     );
     ensure!(
         manifest.sha256.len() == 64 && manifest.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "The installer SHA-256 in the update information is invalid."
+        "The package SHA-256 in the update information is invalid."
     );
     Ok(Some(AvailableUpdate {
         version,
@@ -71,11 +78,12 @@ fn update_from_manifest(bytes: &[u8], installed: &Version) -> Result<Option<Avai
     }))
 }
 
+#[cfg(windows)]
 pub fn download_and_install(repository: &str, update: &AvailableUpdate, data: &Path) -> Result<()> {
     let install_dir = data
         .parent()
         .context("Can't locate the installation folder.")?;
-    let installer = download_installer(repository, update, data)?;
+    let installer = download_package(repository, update, data)?;
 
     // Inno Setup accepts a quoted /DIR value. This also covers custom install locations.
     let mut directory_arg = OsString::from("/DIR=\"");
@@ -89,30 +97,89 @@ pub fn download_and_install(repository: &str, update: &AvailableUpdate, data: &P
     Ok(())
 }
 
-fn installer_url(repository: &str, version: &Version) -> String {
-    format!("https://github.com/{repository}/releases/download/v{version}/{INSTALLER}")
+#[cfg(target_os = "linux")]
+pub fn download_and_install(repository: &str, update: &AvailableUpdate, data: &Path) -> Result<()> {
+    let package = download_package(repository, update, data)?;
+    replace_linux_binary(&package, installed_executable()?)
 }
 
-fn download_installer(repository: &str, update: &AvailableUpdate, data: &Path) -> Result<PathBuf> {
+#[cfg(target_os = "linux")]
+pub fn installed_executable() -> Result<&'static Path> {
+    use std::sync::OnceLock;
+    static EXE: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(exe) = EXE.get() {
+        return Ok(exe);
+    }
+    let exe = std::env::current_exe().context("Can't locate the installed executable.")?;
+    // Keep the original path after an update unlinks the still-running inode.
+    Ok(EXE.get_or_init(|| exe))
+}
+
+#[cfg(target_os = "linux")]
+fn replace_linux_binary(package: &Path, executable: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = executable
+        .parent()
+        .context("Can't locate the installation folder.")?;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(File::open(package)?));
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.path()?.as_ref() != Path::new("meme-soundboard") {
+            continue;
+        }
+        ensure!(
+            entry.header().entry_type().is_file(),
+            "The Linux update executable is invalid."
+        );
+        ensure!(
+            (4..=PACKAGE_LIMIT).contains(&entry.size()),
+            "The Linux update executable is invalid."
+        );
+        let mut magic = [0; 4];
+        entry.read_exact(&mut magic)?;
+        ensure!(
+            &magic == b"\x7fELF",
+            "The Linux update executable is invalid."
+        );
+        let mut staged = tempfile::NamedTempFile::new_in(parent)
+            .context("Can't write to the installation folder.")?;
+        io::copy(&mut magic.as_slice().chain(entry), &mut staged)?;
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))?;
+        staged.as_file().sync_all()?;
+        staged
+            .persist(executable)
+            .context("Can't replace the installed executable.")?;
+        return Ok(());
+    }
+    bail!("The Linux update is missing the application executable.")
+}
+
+fn package_url(repository: &str, version: &Version) -> String {
+    format!("https://github.com/{repository}/releases/download/v{version}/{PACKAGE}")
+}
+
+fn download_package(repository: &str, update: &AvailableUpdate, data: &Path) -> Result<PathBuf> {
     let directory = data.join("updates").join(update.version.to_string());
     fs::create_dir_all(&directory).context("Can't create the updates folder.")?;
-    let installer = directory.join(INSTALLER);
-    if !installer_matches(&installer, update) {
-        let url = installer_url(repository, &update.version);
+    let package = directory.join(PACKAGE);
+    if !package_matches(&package, update) {
+        let url = package_url(repository, &update.version);
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let staging = directory.join(format!("download-{nonce}.part"));
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&staging)
-            .context("Can't create the installer download file.")?;
+            .context("Can't create the package download file.")?;
         let downloaded = (|| {
             download(&url, Stdio::from(file), update.size)?;
             ensure!(
-                installer_matches(&staging, update),
-                "The installer did not match the size and SHA-256 in the update information."
+                package_matches(&staging, update),
+                "The package did not match the size and SHA-256 in the update information."
             );
-            fs::rename(&staging, &installer).context("Can't save the verified installer.")
+            fs::rename(&staging, &package).context("Can't save the verified package.")
         })();
         if downloaded.is_err() {
             let _ = fs::remove_file(&staging);
@@ -120,10 +187,10 @@ fn download_installer(repository: &str, update: &AvailableUpdate, data: &Path) -
         downloaded?;
     }
 
-    Ok(installer)
+    Ok(package)
 }
 
-fn installer_matches(path: &Path, update: &AvailableUpdate) -> bool {
+fn package_matches(path: &Path, update: &AvailableUpdate) -> bool {
     let verify = || -> Result<bool> {
         let file = File::open(path)?;
         if file.metadata()?.len() != update.size {
@@ -135,55 +202,21 @@ fn installer_matches(path: &Path, update: &AvailableUpdate) -> bool {
     verify().unwrap_or(false)
 }
 
-struct HashHandle(BCRYPT_HASH_HANDLE);
-
-impl Drop for HashHandle {
-    fn drop(&mut self) {
-        // This owning handle was returned by BCryptCreateHash.
-        unsafe { BCryptDestroyHash(self.0) };
-    }
-}
-
 fn sha256(mut source: impl Read) -> Result<(u64, String)> {
-    let mut handle = null_mut();
-    // CNG owns the hash object when its buffer is null, and no secret is used for SHA-256.
-    let status = unsafe {
-        BCryptCreateHash(
-            BCRYPT_SHA256_ALG_HANDLE,
-            &mut handle,
-            null_mut(),
-            0,
-            null(),
-            0,
-            0,
-        )
-    };
-    ensure!(
-        status >= 0 && !handle.is_null(),
-        "Can't create a SHA-256 hash."
-    );
-    let handle = HashHandle(handle);
-    let mut bytes = [0; 32 * 1024];
-    let mut length = 0;
-    loop {
-        let read = source.read(&mut bytes)?;
-        if read == 0 {
-            break;
-        }
-        length += read as u64;
-        let status = unsafe { BCryptHashData(handle.0, bytes.as_ptr(), read as u32, 0) };
-        ensure!(status >= 0, "Can't hash the installer.");
-    }
-    let mut digest = [0; 32];
-    let status = unsafe { BCryptFinishHash(handle.0, digest.as_mut_ptr(), digest.len() as u32, 0) };
-    ensure!(status >= 0, "Can't finish hashing the installer.");
-    let digest = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    Ok((length, digest))
+    let mut hash = Sha256::new();
+    let length = io::copy(&mut source, &mut hash)?;
+    Ok((length, format!("{:x}", hash.finalize())))
 }
 
 fn download(url: &str, output: Stdio, limit: u64) -> Result<Vec<u8>> {
+    #[cfg(windows)]
     let curl = system_curl().context("Can't locate Windows' GitHub download helper.")?;
-    let response = Command::new(curl)
+    #[cfg(target_os = "linux")]
+    let curl = "curl";
+    let mut download = Command::new(curl);
+    #[cfg(windows)]
+    download.creation_flags(CREATE_NO_WINDOW);
+    let response = download
         .args([
             "--disable",
             "--silent",
@@ -213,7 +246,6 @@ fn download(url: &str, output: Stdio, limit: u64) -> Result<Vec<u8>> {
         .stdin(Stdio::null())
         .stdout(output)
         .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .context("Can't download the GitHub release file.")?;
     let errors = String::from_utf8_lossy(&response.stderr);
@@ -236,6 +268,7 @@ fn download(url: &str, output: Stdio, limit: u64) -> Result<Vec<u8>> {
     }
 }
 
+#[cfg(windows)]
 fn system_curl() -> Option<PathBuf> {
     let mut buffer = [0; 260];
     // The Windows 11 inbox curl executable lives in the system directory.
@@ -261,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_sha256_matches_the_release_digest_format() {
+    fn sha256_matches_the_release_digest_format() {
         let (length, digest) = sha256(&b"abc"[..]).unwrap();
         assert_eq!(length, 3);
         assert_eq!(
@@ -282,8 +315,10 @@ mod tests {
         assert_eq!(update.size, 42);
         assert_eq!(update.sha256, digest);
         assert_eq!(
-            installer_url("a-nahvi/meme-soundboard", &update.version),
-            "https://github.com/a-nahvi/meme-soundboard/releases/download/v0.4.10/MemeSoundboard-Setup-x64.exe"
+            package_url("a-nahvi/meme-soundboard", &update.version),
+            format!(
+                "https://github.com/a-nahvi/meme-soundboard/releases/download/v0.4.10/{PACKAGE}"
+            ),
         );
     }
 
@@ -300,5 +335,44 @@ mod tests {
         ] {
             assert!(update_from_manifest(&bytes, &installed).is_err());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_update_replaces_only_the_executable() -> Result<()> {
+        use flate2::{Compression, write::GzEncoder};
+        use std::os::unix::fs::PermissionsExt;
+
+        let install = tempfile::tempdir()?;
+        let executable = install.path().join("meme-soundboard");
+        let package = install.path().join(PACKAGE);
+        let clips = install.path().join("data");
+        fs::write(&executable, b"old executable")?;
+        fs::create_dir(&clips)?;
+        fs::write(clips.join("settings.json"), b"custom settings")?;
+
+        let archive = |binary: &[u8]| -> Result<()> {
+            let encoder = GzEncoder::new(File::create(&package)?, Compression::fast());
+            let mut tar = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(binary.len() as u64);
+            header.set_cksum();
+            tar.append_data(&mut header, "meme-soundboard", binary)?;
+            tar.into_inner()?.finish()?;
+            Ok(())
+        };
+        archive(b"invalid executable")?;
+        assert!(replace_linux_binary(&package, &executable).is_err());
+        assert_eq!(fs::read(&executable)?, b"old executable");
+        archive(b"\x7fELF test fixture")?;
+        replace_linux_binary(&package, &executable)?;
+        assert_eq!(fs::read(&executable)?, b"\x7fELF test fixture");
+        assert_eq!(
+            fs::metadata(&executable)?.permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(fs::read(clips.join("settings.json"))?, b"custom settings");
+        Ok(())
     }
 }

@@ -13,7 +13,7 @@ use shadcn_egui::components::{
     slider::Slider,
     switch::Switch,
 };
-use std::{ops::RangeInclusive, process::Command, sync::atomic::Ordering::Relaxed};
+use std::{ops::RangeInclusive, sync::atomic::Ordering::Relaxed};
 
 const ROW_HEIGHT: f32 = 36.0;
 const LABEL_WIDTH: f32 = 140.0;
@@ -36,7 +36,15 @@ impl App {
                         SettingsTab::Mix => self.mix(ui),
                         SettingsTab::Shortcuts => self.stop_shortcut(ui),
                         SettingsTab::Appearance => self.appearance(ui),
-                        SettingsTab::Updates => self.updates.ui(ui, &self.store),
+                        SettingsTab::Updates => {
+                            if self.updates.ui(
+                                ui,
+                                &self.store,
+                                &mut self.settings.automatic_update_checks,
+                            ) {
+                                self.queue_settings_save(ui.ctx());
+                            }
+                        }
                         SettingsTab::Diagnostics => self.diagnostics(ui),
                     },
                 );
@@ -68,8 +76,7 @@ impl App {
                         .add_enabled(
                             !self.refreshing,
                             design::toolbar_button(refresh, Icon::REFRESH, ButtonVariant::Outline)
-                                .size(ButtonSize::Icon)
-                                .busy(self.refreshing),
+                                .size(ButtonSize::Icon),
                         )
                         .on_hover_text(refresh)
                         .clicked()
@@ -131,6 +138,27 @@ impl App {
 
             ui.add_space(9.0);
             ui.horizontal_wrapped(|ui| {
+                #[cfg(target_os = "linux")]
+                if !self.settings.local_playback_only
+                    && self.route_checked
+                    && self.devices.soundboard_microphone.is_none()
+                    && ui
+                        .add_enabled(
+                            !self.preparing_microphone,
+                            design::toolbar_button(
+                                language.text(
+                                    "Set up Soundboard Microphone",
+                                    "راه‌اندازی Soundboard Microphone",
+                                ),
+                                Icon::MIC,
+                                ButtonVariant::Outline,
+                            ),
+                        )
+                        .clicked()
+                {
+                    self.preparing_microphone = true;
+                    self.audio.prepare_microphone();
+                }
                 if ui
                     .add_enabled(
                         self.route.headphones.is_some(),
@@ -181,10 +209,17 @@ impl App {
                     format!("در بازی یا برنامهٔ گفت‌وگو، «{name}» را به‌عنوان میکروفون انتخاب کنید."),
                 )
             } else if self.route.cable.is_none() {
-                language.text(
-                        "Clips play locally. To use voice chat, select Soundboard Microphone in Setup or choose an existing virtual output.",
-                        "کلیپ‌ها به‌صورت محلی پخش می‌شوند. برای گفت‌وگوی صوتی، Soundboard Microphone را در نصب‌کننده فعال کنید یا یک خروجی مجازی موجود را انتخاب کنید.",
-                    ).into()
+                #[cfg(windows)]
+                let hint = language.text(
+                    "Clips play locally. To use voice chat, select Soundboard Microphone in Setup or choose an existing virtual output.",
+                    "کلیپ‌ها به‌صورت محلی پخش می‌شوند. برای گفت‌وگوی صوتی، Soundboard Microphone را در نصب‌کننده فعال کنید یا یک خروجی مجازی موجود را انتخاب کنید.",
+                );
+                #[cfg(target_os = "linux")]
+                let hint = language.text(
+                    "Set up Soundboard Microphone or choose an existing virtual output to send clips to voice chat.",
+                    "برای پخش کلیپ در گفت‌وگوی صوتی، Soundboard Microphone را راه‌اندازی کنید یا یک خروجی مجازی موجود را انتخاب کنید.",
+                );
+                hint.into()
             } else if self.devices.outputs.iter().any(|device| {
                 Some(&device.id) == self.route.cable.as_ref()
                     && device.name.to_ascii_lowercase().starts_with("cable input")
@@ -270,10 +305,30 @@ impl App {
                     }
                 });
             });
+            #[cfg(windows)]
             design::muted(
                     ui,
                     language.text("Shortcuts work on the desktop and in other apps while Soundboard is running.", "تا وقتی برنامه باز است، میان‌برها روی دسکتاپ و در برنامه‌های دیگر هم کار می‌کنند."),
                 );
+            #[cfg(target_os = "linux")]
+            design::muted(
+                ui,
+                if self
+                    .shortcuts
+                    .as_ref()
+                    .is_some_and(|keys| keys.focused_only())
+                {
+                    language.text(
+                        "Shortcuts work while Soundboard is focused in this Wayland session.",
+                        "در این نشست Wayland، میان‌برها وقتی کار می‌کنند که پنجرهٔ Soundboard فعال باشد.",
+                    )
+                } else {
+                    language.text(
+                        "Global shortcuts work in X11 sessions while Soundboard is running.",
+                        "میان‌برهای سراسری در نشست X11 و در زمان اجرای برنامه کار می‌کنند.",
+                    )
+                },
+            );
             if let Some(manager) = &self.shortcuts {
                 let (registered, triggered) = manager.status();
                 design::muted(
@@ -286,6 +341,7 @@ impl App {
                     ),
                 );
             }
+            #[cfg(windows)]
             if ui
                 .add(design::toolbar_button(
                     language.text("Windows startup settings", "تنظیمات اجرای خودکار ویندوز"),
@@ -315,41 +371,62 @@ impl App {
                 ),
             );
             setting_row(ui, |ui| {
-                let label = ui.label(language.text("Language", "زبان"));
-                ui.with_layout(design::end_row(ui), |ui| {
-                    design::select(
-                        ui,
-                        "interface-language",
-                        &mut selected_language,
-                        &["English", "فارسی"],
-                        160.0,
-                    )
-                    .labelled_by(label.id);
-                });
+                let label = design::column_label(
+                    ui,
+                    LABEL_WIDTH,
+                    ROW_HEIGHT,
+                    egui::Label::new(language.text("Language", "زبان")),
+                );
+                design::select(
+                    ui,
+                    "interface-language",
+                    &mut selected_language,
+                    &["English", "فارسی"],
+                    ui.available_width(),
+                )
+                .labelled_by(label.id);
             });
             let mut mode = MODES
                 .iter()
                 .position(|mode| *mode == self.settings.appearance)
                 .unwrap_or_default();
             setting_row(ui, |ui| {
-                let label = ui.label(language.text("Theme", "پوسته"));
+                let label = design::column_label(
+                    ui,
+                    LABEL_WIDTH,
+                    ROW_HEIGHT,
+                    egui::Label::new(language.text("Theme", "پوسته")),
+                );
                 let modes = language.text(["System", "Light", "Dark"], ["سیستم", "روشن", "تیره"]);
-                ui.with_layout(design::end_row(ui), |ui| {
-                    design::select(ui, "appearance-theme", &mut mode, &modes, 160.0)
-                        .labelled_by(label.id);
-                });
+                design::select(
+                    ui,
+                    "appearance-theme",
+                    &mut mode,
+                    &modes,
+                    ui.available_width(),
+                )
+                .labelled_by(label.id);
             });
             if self.settings.appearance != MODES[mode] {
                 self.settings.appearance = MODES[mode];
                 design::set_mode(ui.ctx(), self.settings.appearance);
                 self.queue_settings_save(ui.ctx());
             }
-            let mut enabled = self.settings.close_to_tray;
-            if switch_row(
-                ui,
-                language.text("Close to tray", "رفتن به ناحیهٔ اعلان هنگام بستن"),
-                &mut enabled,
-            ) {
+            #[cfg(windows)]
+            let tray_supported = true;
+            #[cfg(target_os = "linux")]
+            let tray_supported = self.tray_can_hide_window;
+            let mut enabled = self.settings.close_to_tray && tray_supported;
+            if ui
+                .add_enabled_ui(tray_supported, |ui| {
+                    switch_row(
+                        ui,
+                        language.text("Close to tray", "رفتن به ناحیهٔ اعلان هنگام بستن"),
+                        &mut enabled,
+                    )
+                })
+                .inner
+            {
                 match self.tray.enable(enabled, language) {
                     Ok(()) => {
                         self.settings.close_to_tray = enabled;
@@ -357,13 +434,21 @@ impl App {
                     }
                     Err(err) => {
                         self.error(
-                            format!("Couldn't create the Windows tray icon. {err}"),
-                            "ایجاد نماد برنامه در ناحیهٔ اعلان ویندوز ممکن نشد.",
+                            format!("Couldn't create the system tray icon. {err}"),
+                            "ایجاد نماد برنامه در ناحیهٔ اعلان ممکن نشد.",
                         );
                     }
                 }
             }
-            if self.settings.close_to_tray {
+            if !tray_supported {
+                design::muted(
+                    ui,
+                    language.text(
+                        "Close to tray is available in X11 sessions.",
+                        "بستن به ناحیهٔ اعلان در نشست X11 در دسترس است.",
+                    ),
+                );
+            } else if self.settings.close_to_tray {
                 design::muted(
                     ui,
                     language.text(
@@ -412,7 +497,7 @@ impl App {
                     ButtonVariant::Outline,
                 ))
                 .clicked()
-                && let Err(err) = Command::new("explorer.exe").arg(&self.store.root).spawn()
+                && let Err(err) = crate::open_folder(&self.store.root)
             {
                 self.error(
                     format!("Couldn't open the data folder. {err}"),
@@ -533,7 +618,7 @@ fn slider_row(
     })
 }
 
-fn switch_row(ui: &mut Ui, name: &str, value: &mut bool) -> bool {
+pub(super) fn switch_row(ui: &mut Ui, name: &str, value: &mut bool) -> bool {
     setting_row(ui, |ui| {
         let label = ui.label(name);
         ui.with_layout(design::end_row(ui), |ui| {

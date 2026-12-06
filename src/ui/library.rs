@@ -7,7 +7,7 @@ use shadcn_egui::components::{
     badge::{Badge, BadgeVariant},
     button::{ButtonSize, ButtonVariant},
 };
-use std::{fs, process::Command};
+use std::fs;
 
 const ROW_HEIGHT: f32 = 62.0;
 const SHORTCUT_WIDTH: f32 = 156.0;
@@ -66,8 +66,7 @@ impl App {
                     .add_enabled(
                         !self.importing,
                         design::toolbar_button(label, Icon::PLUS, ButtonVariant::Default)
-                            .size(ButtonSize::Lg)
-                            .busy(self.importing),
+                            .size(ButtonSize::Lg),
                     )
                     .clicked()
                 {
@@ -83,8 +82,8 @@ impl App {
                     .clicked()
                 {
                     let folder = self.store.clips_dir();
-                    if let Err(err) = fs::create_dir_all(&folder)
-                        .and_then(|()| Command::new("explorer.exe").arg(folder).spawn())
+                    if let Err(err) =
+                        fs::create_dir_all(&folder).and_then(|()| crate::open_folder(&folder))
                     {
                         self.error(
                             format!("Couldn't open the clips folder. {err}"),

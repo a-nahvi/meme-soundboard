@@ -9,9 +9,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MEME_SOUNDBOARD_GITHUB_REPOSITORY");
     let repository = repository();
     println!("cargo:rustc-env=MEME_SOUNDBOARD_GITHUB_REPOSITORY={repository}");
-    embed_resource::compile("assets/app.rc", embed_resource::NONE)
-        .manifest_required()
-        .expect("compile the Windows application resources");
+    #[cfg(windows)]
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_resource::compile("assets/app.rc", embed_resource::NONE)
+            .manifest_required()
+            .expect("compile the Windows application resources");
+    }
 }
 
 fn repository() -> String {

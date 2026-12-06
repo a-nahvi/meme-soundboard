@@ -1,15 +1,17 @@
 use crate::language::Language;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 use std::{
     ffi::OsStr,
     fs::{self, OpenOptions, TryLockError},
     io::{Read, Write},
-    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
@@ -42,10 +44,13 @@ pub struct Settings {
     pub mic_muted: bool,
     pub monitor_clips: bool,
     pub local_playback_only: bool,
+    #[cfg(target_os = "linux")]
+    pub create_virtual_microphone: bool,
     pub stop_key: String,
     pub appearance: Appearance,
     pub language: Language,
     pub close_to_tray: bool,
+    pub automatic_update_checks: bool,
 }
 
 impl Default for Settings {
@@ -61,10 +66,13 @@ impl Default for Settings {
             mic_muted: false,
             monitor_clips: true,
             local_playback_only: false,
+            #[cfg(target_os = "linux")]
+            create_virtual_microphone: false,
             stop_key: "Ctrl+Alt+0".into(),
             appearance: Appearance::System,
             language: Language::default(),
             close_to_tray: true,
+            automatic_update_checks: true,
         }
     }
 }
@@ -269,18 +277,20 @@ impl Store {
             name: new.name.clone(),
         };
         self.save(RENAME_JOURNAL, &Some(rename))?;
-        if let Err(err) = move_file(&from, &to, MOVEFILE_WRITE_THROUGH) {
+        if let Err(err) = move_file(&from, &to, false) {
             self.finish_rename();
-            return match err.raw_os_error() {
-                Some(80 | 183) => Err(anyhow::anyhow!("A file with that name already exists.")),
-                Some(2 | 3) => Err(anyhow::anyhow!(
+            return match err.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    Err(anyhow::anyhow!("A file with that name already exists."))
+                }
+                std::io::ErrorKind::NotFound => Err(anyhow::anyhow!(
                     "The audio file is missing from the clips folder."
                 )),
                 _ => Err(err).context("Couldn't rename the audio file"),
             };
         }
         if let Err(err) = save() {
-            if let Err(rollback) = move_file(&to, &from, MOVEFILE_WRITE_THROUGH) {
+            if let Err(rollback) = move_file(&to, &from, false) {
                 self.log(&format!(
                     "Couldn't roll back file rename. {rollback}. {err:#}"
                 ));
@@ -347,13 +357,13 @@ impl Store {
     pub fn delete_clip(&self, clip: &Clip, save: impl FnOnce() -> Result<()>) -> Result<()> {
         let from = self.clip_path(&clip.file)?;
         let staged = from.with_extension(format!("{}.tmp", unique_id()));
-        match move_file(&from, &staged, MOVEFILE_WRITE_THROUGH) {
+        match move_file(&from, &staged, false) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return save(),
             Err(err) => return Err(err).context("Couldn't remove the audio file"),
         }
         if let Err(err) = save() {
-            if let Err(rollback) = move_file(&staged, &from, MOVEFILE_WRITE_THROUGH) {
+            if let Err(rollback) = move_file(&staged, &from, false) {
                 self.log(&format!(
                     "Couldn't restore the staged clip {}. {rollback}",
                     staged.display()
@@ -388,8 +398,14 @@ impl Store {
     }
 }
 
+#[cfg(windows)]
 pub fn file_key(name: &str) -> String {
     name.to_lowercase()
+}
+
+#[cfg(target_os = "linux")]
+pub fn file_key(name: &str) -> String {
+    name.to_owned()
 }
 
 fn ensure_filename(name: &str) -> Result<()> {
@@ -440,11 +456,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        move_file(
-            &temp,
-            path,
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )?;
+        move_file(&temp, path, true)?;
         Ok(())
     })();
     if result.is_err() {
@@ -453,7 +465,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     result.with_context(|| format!("Can't save {}", path.display()))
 }
 
-fn move_file(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
+#[cfg(windows)]
+fn move_file(from: &Path, to: &Path, replace: bool) -> std::io::Result<()> {
+    let flags = MOVEFILE_WRITE_THROUGH
+        | if replace {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        };
     let from: Vec<_> = from.as_os_str().encode_wide().chain([0]).collect();
     let to: Vec<_> = to.as_os_str().encode_wide().chain([0]).collect();
     // The UTF-16 paths stay alive during this call. Both paths are on the same volume.
@@ -461,6 +480,16 @@ fn move_file(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
         Err(std::io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn move_file(from: &Path, to: &Path, replace: bool) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    if replace {
+        fs::rename(from, to)
+    } else {
+        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(Into::into)
     }
 }
 

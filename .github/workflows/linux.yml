@@ -1,0 +1,51 @@
+name: Linux checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Lint and test
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libxkbcommon-dev dbus-x11 pipewire-pulse pulseaudio-utils wireplumber
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component clippy
+      - name: Check lint
+        run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo +stable test --locked
+      - name: Test the PipeWire virtual microphone
+        run: |
+          dbus-run-session -- bash -euo pipefail <<'SH'
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
+          pipewire &
+          graph=$!
+          wireplumber &
+          session=$!
+          pipewire-pulse &
+          audio=$!
+          trap 'kill "$graph" "$session" "$audio" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 50); do
+              if pactl info >/dev/null 2>&1; then break; fi
+              sleep .2
+          done
+          pactl info
+          pactl load-module module-null-sink sink_name=soundboard_qa_speakers
+          pactl set-default-sink soundboard_qa_speakers
+          cargo +stable test --locked soundboard_microphone_delivers_both_signals_to_capture -- --ignored --nocapture
+          SH

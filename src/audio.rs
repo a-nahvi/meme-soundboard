@@ -42,6 +42,8 @@ impl Endpoint {
 enum VirtualAudio {
     Vac,
     VbCable,
+    #[cfg(target_os = "linux")]
+    Soundboard,
     Other,
 }
 
@@ -212,6 +214,8 @@ pub enum Event {
     Devices(Devices),
     Route(Route),
     Refreshed,
+    #[cfg(target_os = "linux")]
+    VirtualMicrophoneReady,
     PlaybackQueued {
         preview: bool,
         generation: u64,
@@ -231,6 +235,8 @@ pub enum Failure {
     VoiceOutput,
     Headphones,
     Reconnect,
+    #[cfg(target_os = "linux")]
+    SetupMicrophone,
 }
 
 type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
@@ -359,6 +365,8 @@ enum DecodeRequest {
 enum Command {
     Settings(Settings),
     Refresh,
+    #[cfg(target_os = "linux")]
+    PrepareMicrophone,
     Decoded(Play),
     Seek(Seek),
     Shutdown,
@@ -486,6 +494,11 @@ impl Engine {
 
     pub fn refresh(&self) {
         let _ = self.commands.send(Command::Refresh);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn prepare_microphone(&self) {
+        let _ = self.commands.send(Command::PrepareMicrophone);
     }
 
     pub fn inspect_clip(&self, path: PathBuf, request: u64) -> Result<()> {
@@ -616,12 +629,18 @@ fn clean(value: f32) -> f32 {
 }
 
 fn endpoint(device: &Device) -> Option<Endpoint> {
-    let id = device.id().ok()?.to_string();
+    let id = device.id().ok()?;
     let description = device.description().ok()?;
     let name = description.name().to_owned();
     let virtual_audio = classify_virtual_audio(&name, description.driver().unwrap_or_default());
+    #[cfg(target_os = "linux")]
+    let virtual_audio = match id.id() {
+        crate::linux_audio::SOURCE | crate::linux_audio::SINK => Some(VirtualAudio::Soundboard),
+        id if id.ends_with(".monitor") => Some(VirtualAudio::Other),
+        _ => virtual_audio,
+    };
     Some(Endpoint {
-        id,
+        id: id.to_string(),
         name,
         virtual_audio,
     })
@@ -664,6 +683,19 @@ fn soundboard_microphone(
     inputs: &[Endpoint],
     outputs: &[Endpoint],
 ) -> Option<SoundboardMicrophone> {
+    #[cfg(target_os = "linux")]
+    if let Some(recording) = inputs
+        .iter()
+        .find(|item| item.virtual_audio == Some(VirtualAudio::Soundboard))
+        && let Some(output) = outputs
+            .iter()
+            .find(|item| item.virtual_audio == Some(VirtualAudio::Soundboard))
+    {
+        return Some(SoundboardMicrophone {
+            recording: recording.clone(),
+            output_id: output.id.clone(),
+        });
+    }
     Some(SoundboardMicrophone {
         recording: single_vac_endpoint(inputs)?.clone(),
         output_id: single_vac_endpoint(outputs)?.id.clone(),
@@ -793,7 +825,18 @@ fn run_device_loop(
     params: Arc<Parameters>,
     meter: Arc<Meter>,
 ) {
+    #[cfg(windows)]
     let host = cpal::default_host();
+    #[cfg(target_os = "linux")]
+    let mut host = {
+        if settings.create_virtual_microphone
+            && !settings.local_playback_only
+            && let Err(error) = crate::linux_audio::prepare_microphone()
+        {
+            events(Event::Error(Failure::SetupMicrophone, format!("{error:#}")));
+        }
+        cpal::default_host()
+    };
     let mut devices = None;
     let mut configured = None;
     let mut active = Route::default();
@@ -857,9 +900,34 @@ fn run_device_loop(
                 }
             }
             Ok(Command::Refresh) => {
+                #[cfg(target_os = "linux")]
+                {
+                    if settings.create_virtual_microphone
+                        && !settings.local_playback_only
+                        && let Err(error) = crate::linux_audio::prepare_microphone()
+                    {
+                        events(Event::Error(Failure::SetupMicrophone, format!("{error:#}")));
+                    }
+                    host = cpal::default_host();
+                    running = None;
+                    configured = None;
+                }
                 poll_at = Instant::now();
                 refresh_requested = true;
             }
+            #[cfg(target_os = "linux")]
+            Ok(Command::PrepareMicrophone) => match crate::linux_audio::prepare_microphone() {
+                Ok(()) => {
+                    host = cpal::default_host();
+                    running = None;
+                    configured = None;
+                    poll_at = Instant::now();
+                    events(Event::VirtualMicrophoneReady);
+                }
+                Err(error) => {
+                    events(Event::Error(Failure::SetupMicrophone, format!("{error:#}")));
+                }
+            },
             Ok(Command::Seek(seek)) => {
                 if params.generation(seek.preview).load(Relaxed) != seek.generation {
                     continue;
@@ -1066,7 +1134,7 @@ fn open_input(
 ) -> Result<(Stream, Microphone)> {
     let supported = device.default_input_config()?;
     let format = supported.sample_format();
-    let config = supported.config();
+    let config = stream_config(device, &supported);
     let rate = config.sample_rate;
     let target = (rate as usize * 28 / 1000).max(8);
     let (queue, reader) = RingBuffer::new(target * 8);
@@ -1081,6 +1149,22 @@ fn open_input(
     let stream = with_samples!(format, input_stream, device, config, queue, signals, failed)?;
     stream.play()?;
     Ok((stream, mic))
+}
+
+fn stream_config(_device: &Device, supported: &cpal::SupportedStreamConfig) -> StreamConfig {
+    let config = supported.config();
+    #[cfg(target_os = "linux")]
+    if _device
+        .id()
+        .is_ok_and(|id| id.host() == cpal::HostId::PulseAudio)
+    {
+        // PulseAudio's server default can buffer seconds of audio.
+        return StreamConfig {
+            buffer_size: cpal::BufferSize::Fixed(config.sample_rate / 50),
+            ..config
+        };
+    }
+    config
 }
 
 fn input_stream<T: SizedSample>(
@@ -1287,7 +1371,7 @@ fn open_output(
         supported.sample_format(),
         output_stream,
         device,
-        supported.config(),
+        stream_config(device, &supported),
         output,
         signals,
         failed
@@ -1441,14 +1525,19 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the optional signed VAC Lite device on Windows"]
-    fn soundboard_microphone_delivers_both_signals_to_windows_capture() -> Result<()> {
+    #[cfg_attr(windows, ignore = "requires the optional signed VAC Lite device")]
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "requires an isolated PulseAudio or PipeWire-Pulse session"
+    )]
+    fn soundboard_microphone_delivers_both_signals_to_capture() -> Result<()> {
+        #[cfg(target_os = "linux")]
+        crate::linux_audio::prepare_microphone()?;
         let host = cpal::default_host();
         let devices = enumerate(&host);
-        let virtual_mic = devices
-            .soundboard_microphone
-            .as_ref()
-            .context("Enable VAC Lite playback and recording before running this test")?;
+        let virtual_mic = devices.soundboard_microphone.as_ref().context(
+            "Enable Soundboard Microphone playback and recording before running this test",
+        )?;
         let settings = Settings::default();
         assert_eq!(
             select_route(&devices, &settings).cable.as_deref(),

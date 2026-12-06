@@ -18,4 +18,4 @@ The optional microphone task includes the original Virtual Audio Cable Lite 4.71
 
 ## Iconly
 
-Official installers embed rendered Iconly frames as in-app artwork. The frame atlas is generated locally from a licensed Iconly archive. Iconly's terms govern that artwork. [Iconly licensing](https://iconly.pro/pages/licensing-guide)
+Official Windows and Linux builds embed static Iconly frames as in-app artwork. The atlas is generated locally from a licensed Iconly archive. Iconly's terms govern that artwork. [Iconly licensing](https://iconly.pro/pages/licensing-guide)

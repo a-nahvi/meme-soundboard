@@ -7,14 +7,14 @@ body:
     attributes:
       label: Soundboard version
       description: Find the version in Updates.
-      placeholder: 0.4.6
+      placeholder: 0.5.0
     validations:
       required: true
   - type: input
-    id: windows
+    id: platform
     attributes:
-      label: Windows version
-      placeholder: Windows 11 25H2
+      label: Operating system and desktop session
+      placeholder: Windows 11 25H2 or Ubuntu 24.04 with X11
     validations:
       required: true
   - type: dropdown
@@ -24,6 +24,7 @@ body:
       options:
         - Local playback
         - Soundboard Microphone (VAC Lite)
+        - Soundboard Microphone (PipeWire-Pulse or PulseAudio)
         - VB-CABLE
         - Another virtual audio device
         - Setup, UI, or another feature

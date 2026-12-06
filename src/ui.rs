@@ -7,11 +7,12 @@ mod shortcut_dialog;
 mod trim;
 mod updates;
 
+#[cfg(windows)]
+use crate::native_caption::Caption;
 use crate::{
     audio::{self, ClipProgress, Devices, Engine, Route, Source},
     folder::{FolderSync, Snapshot},
     language::Language,
-    native_caption::Caption,
     shortcuts::{self, Action, Shortcuts},
     storage::{AUDIO_EXTENSIONS, Clip, ClipTrim, LIBRARY_FILE, Settings, Store, file_key},
     tray::{self, Tray},
@@ -141,8 +142,11 @@ pub struct App {
     page: Page,
     animate: bool,
     logo: egui::TextureHandle,
+    #[cfg(windows)]
     caption: Caption,
     tray: Tray,
+    #[cfg(target_os = "linux")]
+    tray_can_hide_window: bool,
     hide_on_first_frame: bool,
     quitting: bool,
     audio: Engine,
@@ -150,6 +154,8 @@ pub struct App {
     route: Route,
     route_checked: bool,
     refreshing: bool,
+    #[cfg(target_os = "linux")]
+    preparing_microphone: bool,
     shortcuts: Option<Shortcuts>,
     shortcut_events: mpsc::Receiver<shortcuts::Event>,
     shortcut_dialog: Option<ShortcutDialog>,
@@ -181,7 +187,7 @@ impl App {
         let audio = Engine::start(settings.clone(), move || wake.request_repaint());
         let (shortcut_send, shortcut_events) = mpsc::channel();
         let (shortcuts, shortcut_error) =
-            match Shortcuts::new(audio.player.clone(), shortcut_send, ctx.clone()) {
+            match Shortcuts::new(audio.player.clone(), shortcut_send, context) {
                 Ok(manager) => (Some(manager), None),
                 Err(err) => (None, Some(format!("{err:#}"))),
             };
@@ -189,9 +195,15 @@ impl App {
         let animate = design::install(ctx, settings.appearance);
         design::set_language(ctx, settings.language);
         let mut tray = Tray::new(ctx);
-        let tray_error = tray
-            .enable(settings.close_to_tray || background, settings.language)
-            .err();
+        #[cfg(target_os = "linux")]
+        let tray_can_hide_window = !crate::is_wayland(context);
+        #[cfg(target_os = "linux")]
+        let background = background && tray_can_hide_window;
+        #[cfg(target_os = "linux")]
+        let enable_tray = tray_can_hide_window && (settings.close_to_tray || background);
+        #[cfg(windows)]
+        let enable_tray = settings.close_to_tray || background;
+        let tray_error = tray.enable(enable_tray, settings.language).err();
         if tray_error.is_some() {
             settings.close_to_tray = false;
             if background {
@@ -219,8 +231,11 @@ impl App {
             page: Page::Library,
             animate,
             logo,
+            #[cfg(windows)]
             caption: Caption::new(context),
             tray,
+            #[cfg(target_os = "linux")]
+            tray_can_hide_window,
             hide_on_first_frame: background && tray_error.is_none(),
             quitting: false,
             audio,
@@ -228,6 +243,8 @@ impl App {
             route: Route::default(),
             route_checked: false,
             refreshing: false,
+            #[cfg(target_os = "linux")]
+            preparing_microphone: false,
             shortcuts,
             shortcut_events,
             shortcut_dialog: None,
@@ -246,12 +263,12 @@ impl App {
         app.update_filter();
         app.register_saved_shortcuts();
         if let Some(error) = shortcut_error {
-            app.error(error, "میان‌برهای سراسری ویندوز در دسترس نیستند.");
+            app.error(error, "میان‌برهای سراسری در دسترس نیستند.");
         }
         if let Some(error) = tray_error {
             app.error(
-                format!("Couldn't create the Windows tray icon. {error}"),
-                "ایجاد نماد برنامه در ناحیهٔ اعلان ویندوز ممکن نشد.",
+                format!("Couldn't create the system tray icon. {error}"),
+                "ایجاد نماد برنامه در ناحیهٔ اعلان ممکن نشد.",
             );
         }
         Ok(app)
@@ -289,6 +306,17 @@ impl App {
                     self.refreshing = false;
                     self.message("Audio devices refreshed", "فهرست دستگاه‌های صوتی تازه شد");
                 }
+                #[cfg(target_os = "linux")]
+                audio::Event::VirtualMicrophoneReady => {
+                    self.preparing_microphone = false;
+                    self.settings.create_virtual_microphone = true;
+                    self.settings.cable = None;
+                    self.settings_changed(ctx);
+                    self.message(
+                        "Soundboard Microphone is ready",
+                        "Soundboard Microphone آماده است",
+                    );
+                }
                 audio::Event::PlaybackQueued {
                     preview,
                     generation,
@@ -322,6 +350,11 @@ impl App {
                         Failure::VoiceOutput => "اتصال به خروجی گفت‌وگوی صوتی ممکن نشد.",
                         Failure::Headphones => "اتصال به خروجی هدفون ممکن نشد.",
                         Failure::Reconnect => "ارتباط صوتی قطع شد. در حال اتصال دوباره…",
+                        #[cfg(target_os = "linux")]
+                        Failure::SetupMicrophone => {
+                            self.preparing_microphone = false;
+                            "ایجاد میکروفون مجازی ممکن نشد. PipeWire-Pulse یا PulseAudio و ابزار pactl را بررسی کنید."
+                        }
                     };
                     self.error(error, message);
                 }
@@ -755,8 +788,8 @@ impl App {
     fn open_shortcut(&mut self, target: ShortcutTarget, ctx: &egui::Context) {
         let Some(manager) = &self.shortcuts else {
             self.error(
-                "Windows shortcuts are unavailable. Restart the soundboard and try again.",
-                "میان‌برهای ویندوز در دسترس نیستند. برنامه را دوباره باز کنید.",
+                "Global shortcuts are unavailable in this session.",
+                "میان‌برهای سراسری در این نشست در دسترس نیستند.",
             );
             return;
         };
@@ -783,7 +816,7 @@ impl App {
         let manager = self
             .shortcuts
             .as_mut()
-            .context("Windows shortcuts are unavailable.")?;
+            .context("Global shortcuts are unavailable.")?;
         match target {
             ShortcutTarget::Stop => {
                 let mut settings = self.settings.clone();
@@ -893,6 +926,7 @@ impl App {
     fn handle_tray(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand as Window;
 
+        #[cfg(windows)]
         if crate::update::shutdown_requested() {
             self.quitting = true;
             ctx.send_viewport_cmd(Window::Close);
@@ -1285,9 +1319,20 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(target_os = "linux")]
+        self.play_focused_shortcut(ctx);
         self.receive_updates(ctx);
         self.handle_tray(ctx);
         self.update_playback();
+        if let Some(version) =
+            self.updates
+                .poll(ctx, &self.store, self.settings.automatic_update_checks)
+        {
+            self.message(
+                format!("Version {version} is available in Settings → Updates."),
+                format!("نسخهٔ {version} در تنظیمات ← به‌روزرسانی در دسترس است."),
+            );
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
@@ -1297,6 +1342,7 @@ impl eframe::App for App {
                 .send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         let p = design::palette(ui);
+        #[cfg(windows)]
         self.caption
             .apply(ui.visuals().dark_mode, p.card, p.card_foreground);
         self.navigation(ui);

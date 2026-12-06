@@ -9,13 +9,14 @@ use shadcn_egui::{
     components::{
         button::{Button, ButtonSize, ButtonVariant},
         card::{Card, CardSize, card_content},
-        icon::{Glyph, Icon as KitIcon, IconShape},
+        icon::{Icon as KitIcon, IconShape},
         kbd::{Kbd, KbdGroup},
         slider::{Slider, SliderVariant},
     },
     style::{AppEnum, AppVariant, Paint, Prop, Radius, Recipe, Role, State, Weight, pick},
     theme::heading_family_for,
 };
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
 };
@@ -181,6 +182,7 @@ pub fn set_mode(ctx: &egui::Context, appearance: Appearance) {
     });
 }
 
+#[cfg(windows)]
 fn system_animations_enabled() -> bool {
     let mut enabled: i32 = 1;
     // SPI_GETCLIENTAREAANIMATION writes a Win32 BOOL into the provided pointer.
@@ -193,6 +195,11 @@ fn system_animations_enabled() -> bool {
         )
     };
     ok == 0 || enabled != 0
+}
+
+#[cfg(target_os = "linux")]
+fn system_animations_enabled() -> bool {
+    true
 }
 
 pub fn palette(ui: &Ui) -> Palette {
@@ -284,9 +291,8 @@ pub fn select(
     ui.scope(|ui| {
         control_colors(ui, p.foreground, p.card, p.accent, p.input);
         ui.spacing_mut().interact_size.y = 36.0;
-        let combobox = egui::ComboBox::from_id_salt(id)
-            .width(width)
-            .wrap_mode(egui::TextWrapMode::Truncate);
+        let width = width.min(ui.available_width());
+        let combobox = egui::ComboBox::from_id_salt(id).width(width).truncate();
         let current = options[*selected];
         let combobox = if rtl {
             combobox.selected_text((egui::Atom::grow(), current))
@@ -294,16 +300,16 @@ pub fn select(
             combobox.selected_text(current)
         };
         let result = combobox.show_ui(ui, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             ui.with_layout(column(ui), |ui| {
                 options.iter().enumerate().find_map(|(index, option)| {
-                    ui.selectable_label(index == *selected, *option)
-                        .clicked()
-                        .then_some(index)
+                    let option = ui.selectable_label(index == *selected, *option);
+                    option.clicked().then_some(index)
                 })
             })
             .inner
         });
-        let mut response = result.response;
+        let mut response = result.response.on_hover_text(current);
         if let Some(Some(index)) = result.inner {
             response.mark_changed();
             *selected = index;
@@ -408,7 +414,6 @@ pub fn action_button(label: &str, variant: ButtonVariant) -> IconButton<'_> {
         icon: None,
         variant,
         size: ButtonSize::Default,
-        busy: false,
         color: None,
     }
 }
@@ -418,18 +423,12 @@ pub struct IconButton<'a> {
     icon: Option<Icon>,
     variant: ButtonVariant,
     size: ButtonSize,
-    busy: bool,
     color: Option<Color32>,
 }
 
 impl IconButton<'_> {
     pub fn size(mut self, size: impl Into<ButtonSize>) -> Self {
         self.size = size.into();
-        self
-    }
-
-    pub fn busy(mut self, busy: bool) -> Self {
-        self.busy = busy;
         self
     }
 
@@ -481,15 +480,11 @@ impl IconButton<'_> {
             };
             let output = button.min_size(egui::vec2(0.0, height)).atom_ui(ui);
             if let (Some(icon), Some(rect)) = (self.icon, output.rect(slot)) {
-                if self.busy {
-                    egui::Spinner::new().color(fg).paint_at(ui, rect);
-                } else {
-                    let mut color = self.color.unwrap_or(fg);
-                    if !output.enabled() {
-                        color = color.gamma_multiply(0.48);
-                    }
-                    icons::paint_hover(ui, &output, rect.expand(1.0), icon, color);
+                let mut color = self.color.unwrap_or(fg);
+                if !output.enabled() {
+                    color = color.gamma_multiply(0.48);
                 }
+                icons::paint(ui, rect.expand(1.0), icon, color);
             }
             output.response
         })
@@ -517,13 +512,8 @@ impl Widget for IconButton<'_> {
         let Some(icon) = self.icon else {
             return ui.add(button);
         };
-        let glyph = if self.busy {
-            Glyph::Spinner
-        } else {
-            ICON_SLOT.into()
-        };
-        let response = ui.add(button.icon(glyph));
-        if self.busy || !ui.is_rect_visible(response.rect) {
+        let response = ui.add(button.icon(ICON_SLOT));
+        if !ui.is_rect_visible(response.rect) {
             return response;
         }
 
@@ -575,7 +565,7 @@ impl Widget for IconButton<'_> {
             color = color.gamma_multiply(0.48);
         }
         let rect = Rect::from_center_size(center, Vec2::splat(slot + 2.0));
-        icons::paint_hover(ui, &response, rect, icon, color);
+        icons::paint(ui, rect, icon, color);
         response
     }
 }

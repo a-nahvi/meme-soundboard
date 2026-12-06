@@ -7,7 +7,6 @@ use notify::{EventKind, RecursiveMode, Watcher};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, Metadata, OpenOptions},
-    os::windows::fs::OpenOptionsExt,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -17,7 +16,10 @@ use std::{
     thread,
     time::{Duration, SystemTime},
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+#[cfg(windows)]
+use {
+    std::os::windows::fs::OpenOptionsExt, windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ,
+};
 
 pub struct Snapshot {
     pub present: HashSet<String>,
@@ -203,7 +205,10 @@ fn scan(
         }
         Err(err) => return Err(err),
     };
+    #[cfg(windows)]
     let mut busy = false;
+    #[cfg(target_os = "linux")]
+    let busy = false;
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
@@ -233,12 +238,13 @@ fn scan(
             continue;
         }
         // A file still held open for writing by Explorer will fail the read-only sharing check.
-        let input = match OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(&path)
-        {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        options.share_mode(FILE_SHARE_READ);
+        let input = match options.open(&path) {
             Ok(file) => file,
+            #[cfg(windows)]
             Err(err) if matches!(err.raw_os_error(), Some(32 | 33)) => {
                 busy = true;
                 continue;

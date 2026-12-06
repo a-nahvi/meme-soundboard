@@ -3,17 +3,23 @@
 mod audio;
 mod folder;
 mod language;
+#[cfg(target_os = "linux")]
+mod linux_audio;
+#[cfg(windows)]
 mod native_caption;
 mod releases;
 mod shortcuts;
 mod storage;
+#[cfg_attr(target_os = "linux", path = "tray_linux.rs")]
 mod tray;
 mod ui;
+#[cfg_attr(target_os = "linux", path = "update_linux.rs")]
 mod update;
 
 use anyhow::{Context, Result};
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+#[cfg(windows)]
 use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{ICON_BIG, LoadIconW, SendMessageW, WM_SETICON},
@@ -26,6 +32,7 @@ fn main() {
         let available = args.next().is_none() && audio::soundboard_microphone_available();
         std::process::exit(i32::from(!available));
     }
+    #[cfg(windows)]
     if mode.as_deref() == Some(std::ffi::OsStr::new("--prepare-update")) {
         let completed = args
             .next()
@@ -47,7 +54,10 @@ fn main() {
 }
 
 fn run(background: bool) -> Result<()> {
+    #[cfg(windows)]
     let exe = std::env::current_exe().context("Can't locate the installation folder")?;
+    #[cfg(target_os = "linux")]
+    let exe = releases::installed_executable()?.to_owned();
     let directory = exe
         .parent()
         .context("Can't locate the installation folder")?;
@@ -57,17 +67,18 @@ fn run(background: bool) -> Result<()> {
         if let Some(lock) = store.try_lock()? {
             break lock;
         }
-        if background || update::show_running_install(&exe)? {
+        if background || update::show_running_install(&exe, &store.root)? {
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
-            anyhow::bail!("Soundboard is running. Open it from the Windows tray.");
+            anyhow::bail!("Soundboard is running. Open it from the system tray.");
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Meme Soundboard")
+            .with_app_id("io.github.a_nahvi.MemeSoundboard")
             .with_inner_size([980.0, 680.0])
             .with_min_inner_size([690.0, 480.0])
             .with_visible(!background)
@@ -79,8 +90,9 @@ fn run(background: bool) -> Result<()> {
         "Meme Soundboard",
         options,
         Box::new(move |context| {
-            update::listen_for_requests(context);
+            update::listen_for_requests(context, &store.root);
             let app = ui::App::new(context, store, background)?;
+            #[cfg(windows)]
             set_taskbar_icon(context);
             Ok(Box::new(app))
         }),
@@ -88,6 +100,7 @@ fn run(background: bool) -> Result<()> {
     .map_err(|err| anyhow::anyhow!("{err}"))
 }
 
+#[cfg(windows)]
 fn set_taskbar_icon(context: &eframe::CreationContext<'_>) {
     const APP_ICON_RESOURCE: u16 = 1;
     let Ok(handle) = context.window_handle() else {
@@ -114,6 +127,25 @@ fn set_taskbar_icon(context: &eframe::CreationContext<'_>) {
             }
         }
     }
+}
+
+fn open_folder(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let program = "explorer.exe";
+    #[cfg(target_os = "linux")]
+    let program = "xdg-open";
+    std::process::Command::new(program)
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+fn is_wayland(context: &eframe::CreationContext<'_>) -> bool {
+    matches!(
+        context.window_handle().map(|handle| handle.as_raw()),
+        Ok(RawWindowHandle::Wayland(_))
+    )
 }
 
 fn window_icon() -> egui::IconData {

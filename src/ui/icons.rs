@@ -1,12 +1,9 @@
-use eframe::egui::{self, Color32, Rect, Response, Ui, Vec2};
+use eframe::egui::{self, Color32, Rect, Ui, Vec2};
 use shadcn_egui::{
     components::icon::{Icon as VectorIcon, paint_icon},
     icons::lucide,
 };
-use std::{
-    f32::consts::{PI, TAU},
-    time::Duration,
-};
+use std::f32::consts::{PI, TAU};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Icon {
@@ -55,12 +52,6 @@ impl Icon {
     pub const CHECK: Self = Self::new(lucide::CHECK);
 }
 
-#[derive(Clone, Copy)]
-struct Hover {
-    icon: Icon,
-    since: f64,
-}
-
 pub(super) fn paint(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
     if icon.filled_star {
         let mut mesh = egui::Mesh::default();
@@ -76,46 +67,4 @@ pub(super) fn paint(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
     } else {
         paint_icon(ui.painter(), rect, &icon.vector, color, 1.8);
     }
-}
-
-pub(super) fn paint_hover(ui: &Ui, response: &Response, rect: Rect, icon: Icon, color: Color32) {
-    const DURATION: f64 = 0.32;
-    let ctx = ui.ctx();
-    let id = response.id.with("icon-hover");
-    let hovered = ui.style().animation_time > 0.0
-        && response.hovered()
-        && response.enabled()
-        && ui.input(|input| {
-            input
-                .pointer
-                .hover_pos()
-                .is_some_and(|pos| response.interact_rect.contains(pos))
-        });
-    if !hovered {
-        ctx.data_mut(|data| data.remove::<Hover>(id));
-        paint(ui, rect, icon, color);
-        return;
-    }
-
-    let now = ui.input(|input| input.time);
-    let since = ctx.data_mut(|data| {
-        let hover = data.get_temp_mut_or_insert_with(id, || Hover { icon, since: now });
-        if hover.icon != icon {
-            *hover = Hover { icon, since: now };
-        }
-        hover.since
-    });
-    let progress = ((now - since) / DURATION).clamp(0.0, 1.0) as f32;
-    let lift = if progress < 1.0 {
-        ctx.request_repaint_after(Duration::from_millis(16));
-        (progress * PI).sin()
-    } else {
-        0.0
-    };
-    paint(
-        ui,
-        rect.expand(lift * 0.75).translate(egui::vec2(0.0, -lift)),
-        icon,
-        color,
-    );
 }

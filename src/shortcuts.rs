@@ -9,15 +9,21 @@ use global_hotkey::{
     hotkey::{Code, HotKey, Modifiers},
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-        mpsc::{self, Sender},
+        mpsc::Sender,
     },
+};
+#[cfg(windows)]
+use std::{
+    collections::VecDeque,
+    sync::mpsc,
     thread::{self, JoinHandle},
 };
+#[cfg(windows)]
 use windows_sys::Win32::{
     System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::{
@@ -68,23 +74,26 @@ pub struct Shortcuts {
     actions: Arc<Mutex<Actions>>,
     capturing: Arc<AtomicBool>,
     activations: Arc<AtomicU64>,
+    #[cfg(target_os = "linux")]
+    activate: Arc<dyn Fn(u32) + Send + Sync>,
 }
 
 impl Shortcuts {
-    pub fn new(player: Player, updates: Sender<Event>, ctx: egui::Context) -> Result<Self> {
-        let manager = HotKeyThread::start().context("Can't start global shortcuts")?;
+    pub fn new(
+        player: Player,
+        updates: Sender<Event>,
+        context: &eframe::CreationContext<'_>,
+    ) -> Result<Self> {
+        let ctx = context.egui_ctx.clone();
+        let manager = HotKeyThread::start(context).context("Can't start shortcuts")?;
         let actions = Arc::new(Mutex::new(Actions::default()));
         let bindings = actions.clone();
         let capturing = Arc::new(AtomicBool::new(false));
         let record = capturing.clone();
         let activations = Arc::new(AtomicU64::new(0));
         let triggered = activations.clone();
-        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-            if event.state() != HotKeyState::Pressed {
-                return;
-            }
+        let activate = Arc::new(move |id| {
             let Some(binding) = bindings.lock().ok().and_then(|map| {
-                let id = event.id();
                 if let Some((primary, alias_text)) = map.aliases.get(&id) {
                     map.primary.get(primary).map(|binding| Binding {
                         action: binding.action.clone(),
@@ -96,7 +105,7 @@ impl Shortcuts {
             }) else {
                 return;
             };
-            let update = if record.swap(false, Relaxed) && crate::update::owns_foreground() {
+            let update = if record.swap(false, Relaxed) && owns_foreground(&ctx) {
                 Event::Captured(binding.text)
             } else {
                 triggered.fetch_add(1, Relaxed);
@@ -123,15 +132,44 @@ impl Shortcuts {
             if updates.send(update).is_ok() {
                 ctx.request_repaint();
             }
+        });
+        let on_trigger = activate.clone();
+        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+            if event.state() == HotKeyState::Pressed {
+                on_trigger(event.id());
+            }
         }));
         Ok(Self {
             manager,
             actions,
             capturing,
             activations,
+            #[cfg(target_os = "linux")]
+            activate,
             registered: HashMap::new(),
             aliases: HashMap::new(),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn focused_only(&self) -> bool {
+        self.manager.0.is_none()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn activate_focused(&self, shortcut: &str) -> bool {
+        let Ok(key) = shortcut.parse::<HotKey>() else {
+            return false;
+        };
+        let Some(binding) = self
+            .registered
+            .values()
+            .find(|binding| chord(**binding) == chord(key))
+        else {
+            return false;
+        };
+        (self.activate)(binding.id());
+        true
     }
 
     pub fn capture(&self, active: bool) {
@@ -252,7 +290,7 @@ impl Shortcuts {
             if let Err(err) = self
                 .manager
                 .request(WorkerCommand::Register(*new))
-                .context("Windows couldn't register that shortcut. Try another combination.")
+                .context("The system couldn't register that shortcut. Try another combination.")
             {
                 self.sync_number_pad();
                 return Err(err);
@@ -296,6 +334,16 @@ fn chord(key: HotKey) -> Chord {
     (key.mods, key.key)
 }
 
+#[cfg(windows)]
+fn owns_foreground(_: &egui::Context) -> bool {
+    crate::update::owns_foreground()
+}
+
+#[cfg(target_os = "linux")]
+fn owns_foreground(ctx: &egui::Context) -> bool {
+    ctx.input(|input| input.focused)
+}
+
 fn number_pad_alias(code: Code) -> Option<Code> {
     Some(match code {
         Code::Digit0 => Code::Numpad0,
@@ -312,24 +360,29 @@ fn number_pad_alias(code: Code) -> Option<Code> {
     })
 }
 
+#[cfg(windows)]
 const WORKER_MESSAGE: u32 = WM_APP + 1;
 
 enum WorkerCommand {
     Register(HotKey),
     Unregister(HotKey),
+    #[cfg(windows)]
     Exit,
 }
 
+#[cfg(windows)]
 type CommandQueue = Arc<Mutex<VecDeque<(WorkerCommand, Sender<Result<()>>)>>>;
 
+#[cfg(windows)]
 struct HotKeyThread {
     id: u32,
     queue: CommandQueue,
     handle: Option<JoinHandle<()>>,
 }
 
+#[cfg(windows)]
 impl HotKeyThread {
-    fn start() -> Result<Self> {
+    fn start(_: &eframe::CreationContext<'_>) -> Result<Self> {
         let queue: CommandQueue = Arc::new(Mutex::new(VecDeque::new()));
         let worker_queue = queue.clone();
         let (ready, started) = mpsc::channel();
@@ -403,6 +456,7 @@ impl HotKeyThread {
     }
 }
 
+#[cfg(windows)]
 impl Drop for HotKeyThread {
     fn drop(&mut self) {
         if self.request(WorkerCommand::Exit).is_ok()
@@ -410,5 +464,30 @@ impl Drop for HotKeyThread {
         {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct HotKeyThread(Option<GlobalHotKeyManager>);
+
+#[cfg(target_os = "linux")]
+impl HotKeyThread {
+    fn start(context: &eframe::CreationContext<'_>) -> Result<Self> {
+        if crate::is_wayland(context) {
+            Ok(Self(None))
+        } else {
+            Ok(Self(Some(GlobalHotKeyManager::new()?)))
+        }
+    }
+
+    fn request(&self, command: WorkerCommand) -> Result<()> {
+        let Some(manager) = &self.0 else {
+            return Ok(());
+        };
+        match command {
+            WorkerCommand::Register(key) => manager.register(key)?,
+            WorkerCommand::Unregister(key) => manager.unregister(key)?,
+        }
+        Ok(())
     }
 }

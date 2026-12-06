@@ -77,7 +77,7 @@ fn show_message() -> u32 {
     })
 }
 
-pub fn listen_for_requests(context: &eframe::CreationContext<'_>) {
+pub fn listen_for_requests(context: &eframe::CreationContext<'_>, _: &Path) {
     let Ok(handle) = context.window_handle() else {
         return;
     };
@@ -153,7 +153,7 @@ pub fn close_running_install(executable: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn show_running_install(executable: &Path) -> Result<bool> {
+pub fn show_running_install(executable: &Path, _: &Path) -> Result<bool> {
     let target = fs::canonicalize(executable)?;
     if show_message() == 0 {
         return Err(io::Error::last_os_error())
