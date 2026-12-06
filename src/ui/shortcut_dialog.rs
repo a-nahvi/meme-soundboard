@@ -160,7 +160,7 @@ impl App {
         let Some(shortcuts) = &self.shortcuts else {
             return;
         };
-        if !shortcuts.focused_only()
+        if !shortcuts.uses_wayland_portal()
             || ctx.egui_wants_keyboard_input()
             || self.shortcut_dialog.is_some()
             || self.clip_details.is_some()

@@ -16,9 +16,11 @@ Run the Windows installer. The default location is `%LOCALAPPDATA%\Programs\Meme
 
 ### Linux
 
-The x86-64 package targets Ubuntu 22.04 and compatible newer desktop distributions with glibc 2.35 or later. It runs on X11 and Wayland. X11 supports global shortcuts and Close to tray on desktops with StatusNotifierItem support. In a native Wayland session, shortcuts work while Soundboard is focused.
+The x86-64 package targets Ubuntu 22.04 and compatible newer desktop distributions with glibc 2.35 or later. It runs on X11 and Wayland. Close to tray uses the desktop's StatusNotifierItem support. Background shortcuts on Wayland use the desktop's XDG Global Shortcuts portal. [Portal documentation](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html)
 
 Extract the archive into a writable folder and run `./meme-soundboard` for portable use. To add the app to the desktop launcher for your account, run `./install.sh` from the extracted folder. The script installs it under `${XDG_DATA_HOME:-$HOME/.local/share}/meme-soundboard`.
+
+For Wayland shortcuts, run `./install.sh` to register the desktop entry, then approve your shortcuts in the desktop dialog. **Settings → Shortcuts** shows the number of shortcuts your desktop registered. On Wayland sessions without a working Global Shortcuts portal, saved shortcuts work while the Soundboard window has focus.
 
 A graphical desktop normally provides EGL or GLX, Mesa or a GPU driver, ALSA, and a D-Bus session. Install `curl` for updates, `xdg-utils` to open folders, and the XDG Desktop Portal and a desktop backend for file selection. Install `pactl` (`pulseaudio-utils` on Ubuntu) and run PipeWire with its PulseAudio compatibility service or PulseAudio for the virtual microphone.
 

@@ -1,9 +1,11 @@
+#[cfg(target_os = "linux")]
+use crate::wayland_shortcuts::{Portal, Requested, Status};
 use crate::{
     audio::{Player, Source},
     storage::ClipTrim,
+    wake::Wake,
 };
 use anyhow::{Context, Result, anyhow, bail};
-use eframe::egui;
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code, HotKey, Modifiers},
@@ -51,6 +53,10 @@ pub enum Event {
     Stopped,
     Captured(String),
     Error(String),
+    #[cfg(target_os = "linux")]
+    PortalUnavailable(String),
+    #[cfg(target_os = "linux")]
+    PortalReady(usize),
 }
 
 #[derive(Clone)]
@@ -76,22 +82,30 @@ pub struct Shortcuts {
     activations: Arc<AtomicU64>,
     #[cfg(target_os = "linux")]
     activate: Arc<dyn Fn(u32) + Send + Sync>,
+    #[cfg(target_os = "linux")]
+    portal: Option<Portal>,
 }
 
 impl Shortcuts {
     pub fn new(
         player: Player,
         updates: Sender<Event>,
-        context: &eframe::CreationContext<'_>,
+        wake: Wake,
+        #[cfg(target_os = "linux")] wayland: bool,
     ) -> Result<Self> {
-        let ctx = context.egui_ctx.clone();
-        let manager = HotKeyThread::start(context).context("Can't start shortcuts")?;
+        let manager = HotKeyThread::start(
+            #[cfg(target_os = "linux")]
+            wayland,
+        )
+        .context("Can't start shortcuts")?;
         let actions = Arc::new(Mutex::new(Actions::default()));
         let bindings = actions.clone();
         let capturing = Arc::new(AtomicBool::new(false));
         let record = capturing.clone();
         let activations = Arc::new(AtomicU64::new(0));
         let triggered = activations.clone();
+        let notify = wake.clone();
+        let trigger_updates = updates.clone();
         let activate = Arc::new(move |id| {
             let Some(binding) = bindings.lock().ok().and_then(|map| {
                 if let Some((primary, alias_text)) = map.aliases.get(&id) {
@@ -105,7 +119,7 @@ impl Shortcuts {
             }) else {
                 return;
             };
-            let update = if record.swap(false, Relaxed) && owns_foreground(&ctx) {
+            let update = if record.swap(false, Relaxed) && owns_foreground(&notify) {
                 Event::Captured(binding.text)
             } else {
                 triggered.fetch_add(1, Relaxed);
@@ -129,8 +143,8 @@ impl Shortcuts {
                     }
                 }
             };
-            if updates.send(update).is_ok() {
-                ctx.request_repaint();
+            if trigger_updates.send(update).is_ok() {
+                notify.request();
             }
         });
         let on_trigger = activate.clone();
@@ -139,6 +153,10 @@ impl Shortcuts {
                 on_trigger(event.id());
             }
         }));
+        #[cfg(target_os = "linux")]
+        let portal = wayland
+            .then(|| Portal::start(activate.clone(), updates, wake))
+            .transpose()?;
         Ok(Self {
             manager,
             actions,
@@ -146,14 +164,44 @@ impl Shortcuts {
             activations,
             #[cfg(target_os = "linux")]
             activate,
+            #[cfg(target_os = "linux")]
+            portal,
             registered: HashMap::new(),
             aliases: HashMap::new(),
         })
     }
 
     #[cfg(target_os = "linux")]
-    pub fn focused_only(&self) -> bool {
-        self.manager.0.is_none()
+    pub fn uses_wayland_portal(&self) -> bool {
+        self.portal.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn portal_status(&self) -> Option<Status> {
+        self.portal.as_ref().map(|portal| portal.status().0)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn refresh_wayland_portal(&self) {
+        let Some(portal) = &self.portal else { return };
+        let actions = self.actions.lock().unwrap();
+        let entries = self
+            .registered
+            .iter()
+            .filter_map(|(id, key)| {
+                let binding = actions.primary.get(&key.id())?;
+                let description = match &binding.action {
+                    Action::Play { title, .. } => format!("Play {title}"),
+                    Action::Stop => "Stop playback".to_owned(),
+                };
+                Some(Requested {
+                    id: id.clone(),
+                    key: *key,
+                    description,
+                })
+            })
+            .collect();
+        portal.replace(entries);
     }
 
     #[cfg(target_os = "linux")]
@@ -168,6 +216,13 @@ impl Shortcuts {
         else {
             return false;
         };
+        if self
+            .portal
+            .as_ref()
+            .is_some_and(|portal| portal.trigger_description(binding.id()).is_some())
+        {
+            return false;
+        }
         (self.activate)(binding.id());
         true
     }
@@ -177,11 +232,25 @@ impl Shortcuts {
     }
 
     pub fn is_registered(&self, id: &str) -> bool {
-        self.registered.contains_key(id)
+        let Some(key) = self.registered.get(id) else {
+            return false;
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(portal) = &self.portal {
+            return portal.trigger_description(key.id()).is_some();
+        }
+        let _ = key;
+        true
     }
 
     pub fn status(&self) -> (usize, u64) {
-        (self.registered.len(), self.activations.load(Relaxed))
+        let count = self.registered.len();
+        #[cfg(target_os = "linux")]
+        let count = self
+            .portal
+            .as_ref()
+            .map_or(count, |portal| portal.status().1);
+        (count, self.activations.load(Relaxed))
     }
 
     fn available_id(&self) -> Result<u32> {
@@ -206,6 +275,10 @@ impl Shortcuts {
     }
 
     fn sync_number_pad(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.portal.is_some() {
+            return;
+        }
         let wanted: HashMap<Chord, u32> = self
             .registered
             .values()
@@ -324,6 +397,11 @@ impl Shortcuts {
         }
         drop(actions);
         if changed {
+            #[cfg(target_os = "linux")]
+            if self.portal.is_some() {
+                self.refresh_wayland_portal();
+                return Ok(());
+            }
             self.sync_number_pad();
         }
         Ok(())
@@ -335,13 +413,13 @@ fn chord(key: HotKey) -> Chord {
 }
 
 #[cfg(windows)]
-fn owns_foreground(_: &egui::Context) -> bool {
+fn owns_foreground(_: &Wake) -> bool {
     crate::update::owns_foreground()
 }
 
 #[cfg(target_os = "linux")]
-fn owns_foreground(ctx: &egui::Context) -> bool {
-    ctx.input(|input| input.focused)
+fn owns_foreground(wake: &Wake) -> bool {
+    wake.focused()
 }
 
 fn number_pad_alias(code: Code) -> Option<Code> {
@@ -382,7 +460,7 @@ struct HotKeyThread {
 
 #[cfg(windows)]
 impl HotKeyThread {
-    fn start(_: &eframe::CreationContext<'_>) -> Result<Self> {
+    fn start() -> Result<Self> {
         let queue: CommandQueue = Arc::new(Mutex::new(VecDeque::new()));
         let worker_queue = queue.clone();
         let (ready, started) = mpsc::channel();
@@ -472,8 +550,8 @@ struct HotKeyThread(Option<GlobalHotKeyManager>);
 
 #[cfg(target_os = "linux")]
 impl HotKeyThread {
-    fn start(context: &eframe::CreationContext<'_>) -> Result<Self> {
-        if crate::is_wayland(context) {
+    fn start(wayland: bool) -> Result<Self> {
+        if wayland {
             Ok(Self(None))
         } else {
             Ok(Self(Some(GlobalHotKeyManager::new()?)))

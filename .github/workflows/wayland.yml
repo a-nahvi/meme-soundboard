@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   wayland:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -17,13 +17,23 @@ jobs:
       - name: Install a nested KWin Wayland desktop
         run: |
           sudo apt-get update
+          kwin=kwin-wayland
+          if ! apt-cache show "$kwin" 2>/dev/null | grep '^Package:' >/dev/null; then kwin=kwin; fi
           sudo apt-get install -y --no-install-recommends \
-            kwin-wayland xdg-desktop-portal-kde qtwayland5 xvfb xauth xdotool \
-            libgl1-mesa-dri libegl-mesa0 python3-dbus python3-gi curl
-      - name: Test the currently published application
+            "$kwin" xdg-desktop-portal-kde qt6-wayland weston xvfb xauth xdotool \
+            libgl1-mesa-dri libegl-mesa0 libasound2-dev libxkbcommon-dev \
+            python3-dbus python3-gi gir1.2-gtk-3.0 pulseaudio pulseaudio-utils \
+            scrot tesseract-ocr tesseract-ocr-eng
+      - name: Build Soundboard
+        run: cargo +stable build --locked
+      - name: Test global shortcuts with the window in the tray
         run: |
-          mkdir -p "$RUNNER_TEMP/soundboard-baseline"
-          curl -fsSL "https://github.com/${{ github.repository }}/releases/download/v0.5.0/meme-soundboard-linux-x64.tar.gz" |
-            tar -xz -C "$RUNNER_TEMP/soundboard-baseline"
+          mkdir -p "$RUNNER_TEMP/soundboard-wayland"
           dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24' \
-            bash tools/test-wayland.sh "$RUNNER_TEMP/soundboard-baseline/meme-soundboard"
+            bash tools/test-wayland.sh target/debug/meme-soundboard "$RUNNER_TEMP/soundboard-wayland"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: wayland-diagnostics
+          path: ${{ runner.temp }}/soundboard-wayland/
+          retention-days: 7

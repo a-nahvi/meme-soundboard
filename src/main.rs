@@ -5,6 +5,8 @@ mod folder;
 mod language;
 #[cfg(target_os = "linux")]
 mod linux_audio;
+#[cfg(target_os = "linux")]
+mod linux_session;
 #[cfg(windows)]
 mod native_caption;
 mod releases;
@@ -15,15 +17,22 @@ mod tray;
 mod ui;
 #[cfg_attr(target_os = "linux", path = "update_linux.rs")]
 mod update;
+mod wake;
+#[cfg(target_os = "linux")]
+mod wayland_shortcuts;
 
 use anyhow::{Context, Result};
 use eframe::egui;
+#[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(windows)]
 use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{ICON_BIG, LoadIconW, SendMessageW, WM_SETICON},
 };
+
+const APP_NAME: &str = "Meme Soundboard";
+const APP_ID: &str = "io.github.a_nahvi.MemeSoundboard";
 
 fn main() {
     let mut args = std::env::args_os().skip(1);
@@ -46,7 +55,7 @@ fn main() {
     if let Err(error) = run(background) {
         eprintln!("{error:#}");
         rfd::MessageDialog::new()
-            .set_title("Meme Soundboard")
+            .set_title(APP_NAME)
             .set_description(format!("{error:#}"))
             .set_level(rfd::MessageLevel::Error)
             .show();
@@ -77,8 +86,8 @@ fn run(background: bool) -> Result<()> {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Meme Soundboard")
-            .with_app_id("io.github.a_nahvi.MemeSoundboard")
+            .with_title(APP_NAME)
+            .with_app_id(APP_ID)
             .with_inner_size([980.0, 680.0])
             .with_min_inner_size([690.0, 480.0])
             .with_visible(!background)
@@ -86,13 +95,25 @@ fn run(background: bool) -> Result<()> {
             .with_icon(window_icon()),
         ..Default::default()
     };
+    #[cfg(target_os = "linux")]
+    {
+        linux_session::run(store, background, options)
+    }
+    #[cfg(windows)]
     eframe::run_native(
-        "Meme Soundboard",
+        APP_NAME,
         options,
         Box::new(move |context| {
             update::listen_for_requests(context, &store.root);
-            let app = ui::App::new(context, store, background)?;
-            #[cfg(windows)]
+            let wake = wake::Wake::new();
+            wake.set_window(Some(&context.egui_ctx));
+            let app = ui::App::new(
+                &context.egui_ctx,
+                store,
+                background,
+                wake,
+                native_caption::Caption::new(context),
+            )?;
             set_taskbar_icon(context);
             Ok(Box::new(app))
         }),
@@ -138,14 +159,6 @@ fn open_folder(path: &std::path::Path) -> std::io::Result<()> {
         .arg(path)
         .spawn()
         .map(|_| ())
-}
-
-#[cfg(target_os = "linux")]
-fn is_wayland(context: &eframe::CreationContext<'_>) -> bool {
-    matches!(
-        context.window_handle().map(|handle| handle.as_raw()),
-        Ok(RawWindowHandle::Wayland(_))
-    )
 }
 
 fn window_icon() -> egui::IconData {

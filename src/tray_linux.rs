@@ -1,6 +1,5 @@
-use crate::language::Language;
+use crate::{language::Language, wake::Wake};
 use anyhow::Result;
-use eframe::egui;
 use ksni::{
     Icon, MenuItem,
     blocking::{Handle, TrayMethods},
@@ -16,17 +15,17 @@ pub enum Action {
 
 pub struct Tray {
     icon: Option<Handle<IconMenu>>,
-    ctx: egui::Context,
+    wake: Wake,
     send: Sender<Action>,
     pub actions: Receiver<Action>,
 }
 
 impl Tray {
-    pub fn new(ctx: &egui::Context) -> Self {
+    pub fn new(wake: Wake) -> Self {
         let (send, actions) = mpsc::channel();
         Self {
             icon: None,
-            ctx: ctx.clone(),
+            wake,
             send,
             actions,
         }
@@ -45,7 +44,7 @@ impl Tray {
             self.icon = Some(
                 IconMenu {
                     language,
-                    ctx: self.ctx.clone(),
+                    wake: self.wake.clone(),
                     send: self.send.clone(),
                 }
                 .spawn()?,
@@ -64,25 +63,25 @@ impl Tray {
 
 struct IconMenu {
     language: Language,
-    ctx: egui::Context,
+    wake: Wake,
     send: Sender<Action>,
 }
 
 impl IconMenu {
     fn send(&self, action: Action) {
         if self.send.send(action).is_ok() {
-            self.ctx.request_repaint();
+            self.wake.request();
         }
     }
 }
 
 impl ksni::Tray for IconMenu {
     fn id(&self) -> String {
-        "io.github.a_nahvi.MemeSoundboard".into()
+        crate::APP_ID.into()
     }
 
     fn title(&self) -> String {
-        "Meme Soundboard".into()
+        crate::APP_NAME.into()
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {

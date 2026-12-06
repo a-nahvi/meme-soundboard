@@ -2119,13 +2119,17 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "meme-soundboard"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
+ "ashpd",
+ "async-channel",
+ "async-io",
  "cpal",
  "eframe",
  "embed-resource",
  "flate2",
+ "futures-lite",
  "global-hotkey",
  "ksni",
  "notify",

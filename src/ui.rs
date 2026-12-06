@@ -16,6 +16,7 @@ use crate::{
     shortcuts::{self, Action, Shortcuts},
     storage::{AUDIO_EXTENSIONS, Clip, ClipTrim, LIBRARY_FILE, Settings, Store, file_key},
     tray::{self, Tray},
+    wake::Wake,
 };
 use anyhow::{Context, Result, bail};
 use eframe::egui::{self, Align2, Frame, Margin, RichText, Stroke, Ui};
@@ -146,7 +147,9 @@ pub struct App {
     caption: Caption,
     tray: Tray,
     #[cfg(target_os = "linux")]
-    tray_can_hide_window: bool,
+    wayland: bool,
+    #[cfg(target_os = "linux")]
+    wayland_detached: bool,
     hide_on_first_frame: bool,
     quitting: bool,
     audio: Engine,
@@ -174,51 +177,48 @@ pub struct App {
 
 impl App {
     pub fn new(
-        context: &eframe::CreationContext<'_>,
+        ctx: &egui::Context,
         store: Store,
         background: bool,
+        #[cfg(target_os = "linux")] wayland: bool,
+        wake: Wake,
+        #[cfg(windows)] caption: Caption,
     ) -> Result<Self> {
-        let ctx = &context.egui_ctx;
         let mut settings: Settings = store.read(SETTINGS_FILE)?;
         let clips = store.read_library()?;
-        let wake = ctx.clone();
-        let folder = FolderSync::start(store.clone(), &clips, move || wake.request_repaint());
-        let wake = ctx.clone();
-        let audio = Engine::start(settings.clone(), move || wake.request_repaint());
+        let notify = wake.clone();
+        let folder = FolderSync::start(store.clone(), &clips, move || notify.request());
+        let notify = wake.clone();
+        let audio = Engine::start(settings.clone(), move || notify.request());
         let (shortcut_send, shortcut_events) = mpsc::channel();
-        let (shortcuts, shortcut_error) =
-            match Shortcuts::new(audio.player.clone(), shortcut_send, context) {
-                Ok(manager) => (Some(manager), None),
-                Err(err) => (None, Some(format!("{err:#}"))),
-            };
+        let (shortcuts, shortcut_error) = match Shortcuts::new(
+            audio.player.clone(),
+            shortcut_send,
+            wake.clone(),
+            #[cfg(target_os = "linux")]
+            wayland,
+        ) {
+            Ok(manager) => (Some(manager), None),
+            Err(err) => (None, Some(format!("{err:#}"))),
+        };
         let (import_send, import_updates) = mpsc::channel();
         let animate = design::install(ctx, settings.appearance);
         design::set_language(ctx, settings.language);
-        let mut tray = Tray::new(ctx);
         #[cfg(target_os = "linux")]
-        let tray_can_hide_window = !crate::is_wayland(context);
-        #[cfg(target_os = "linux")]
-        let background = background && tray_can_hide_window;
-        #[cfg(target_os = "linux")]
-        let enable_tray = tray_can_hide_window && (settings.close_to_tray || background);
+        let mut tray = Tray::new(wake);
         #[cfg(windows)]
-        let enable_tray = settings.close_to_tray || background;
-        let tray_error = tray.enable(enable_tray, settings.language).err();
+        let mut tray = Tray::new(ctx);
+        let tray_error = tray
+            .enable(settings.close_to_tray || background, settings.language)
+            .err();
         if tray_error.is_some() {
             settings.close_to_tray = false;
             if background {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
         }
-        let brand = crate::window_icon();
-        let logo = ctx.load_texture(
-            "meme-soundboard-logo",
-            egui::ColorImage::from_rgba_unmultiplied(
-                [brand.width as usize, brand.height as usize],
-                &brand.rgba,
-            ),
-            egui::TextureOptions::LINEAR,
-        );
+        #[cfg(target_os = "linux")]
+        let wayland_detached = wayland && background && tray.enabled();
         let mut app = Self {
             store,
             settings,
@@ -230,12 +230,14 @@ impl App {
             favorites: false,
             page: Page::Library,
             animate,
-            logo,
+            logo: load_logo(ctx),
             #[cfg(windows)]
-            caption: Caption::new(context),
+            caption,
             tray,
             #[cfg(target_os = "linux")]
-            tray_can_hide_window,
+            wayland,
+            #[cfg(target_os = "linux")]
+            wayland_detached,
             hide_on_first_frame: background && tray_error.is_none(),
             quitting: false,
             audio,
@@ -272,6 +274,36 @@ impl App {
             );
         }
         Ok(app)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn wayland_detached(&self) -> bool {
+        self.wayland_detached
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn attach_window(&mut self, ctx: &egui::Context) {
+        self.wayland_detached = false;
+        self.hide_on_first_frame = false;
+        self.logo = load_logo(ctx);
+        self.animate = design::install(ctx, self.settings.appearance);
+        design::set_language(ctx, self.settings.language);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn wait_for_window(&mut self) -> bool {
+        let context = egui::Context::default();
+        loop {
+            let show = self.tray_actions();
+            if self.quitting {
+                return false;
+            }
+            if show || !self.tray.enabled() {
+                return true;
+            }
+            self.advance(&context);
+            std::thread::park_timeout(Duration::from_secs(1));
+        }
     }
 
     fn register_saved_shortcuts(&mut self) {
@@ -379,6 +411,15 @@ impl App {
                 }
                 shortcuts::Event::Error(error) => {
                     self.error(error, "اجرای میان‌بر ممکن نشد. گزارش عیب‌یابی را ببینید.")
+                }
+                #[cfg(target_os = "linux")]
+                shortcuts::Event::PortalUnavailable(error) => {
+                    self.store.log(&format!("Wayland shortcuts: {error}"));
+                }
+                #[cfg(target_os = "linux")]
+                shortcuts::Event::PortalReady(count) => {
+                    self.store
+                        .log(&format!("Wayland global shortcuts active: {count}"));
                 }
             }
         }
@@ -923,28 +964,31 @@ impl App {
         self.update_filter();
     }
 
+    fn tray_actions(&mut self) -> bool {
+        let mut show = crate::update::show_requested();
+        while let Ok(action) = self.tray.actions.try_recv() {
+            match action {
+                tray::Action::Show => show = true,
+                tray::Action::Stop => self.stop(),
+                tray::Action::Quit => self.quitting = true,
+            }
+        }
+        show
+    }
+
     fn handle_tray(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand as Window;
 
         #[cfg(windows)]
         if crate::update::shutdown_requested() {
             self.quitting = true;
+        }
+        let show = self.tray_actions();
+        if self.quitting {
             ctx.send_viewport_cmd(Window::Close);
             return;
         }
-
-        let mut show = crate::update::show_requested();
-        while let Ok(action) = self.tray.actions.try_recv() {
-            match action {
-                tray::Action::Show => show = true,
-                tray::Action::Stop => self.stop(),
-                tray::Action::Quit => {
-                    self.quitting = true;
-                    ctx.send_viewport_cmd(Window::Close);
-                }
-            }
-        }
-        if show && !self.quitting {
+        if show {
             self.hide_on_first_frame = false;
             ctx.send_viewport_cmd(Window::Visible(true));
             ctx.send_viewport_cmd(Window::Minimized(false));
@@ -955,12 +999,17 @@ impl App {
         }
     }
 
-    fn hide_to_tray(&self, ctx: &egui::Context) -> bool {
+    fn hide_to_tray(&mut self, ctx: &egui::Context) -> bool {
         if self.quitting || !self.settings.close_to_tray || !self.tray.enabled() {
             return false;
         }
         if let Some(shortcuts) = &self.shortcuts {
             shortcuts.capture(false);
+        }
+        #[cfg(target_os = "linux")]
+        if self.wayland {
+            self.wayland_detached = true;
+            return false;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         true
@@ -1317,12 +1366,9 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        #[cfg(target_os = "linux")]
-        self.play_focused_shortcut(ctx);
+impl App {
+    fn advance(&mut self, ctx: &egui::Context) {
         self.receive_updates(ctx);
-        self.handle_tray(ctx);
         self.update_playback();
         if let Some(version) =
             self.updates
@@ -1333,6 +1379,15 @@ impl eframe::App for App {
                 format!("نسخهٔ {version} در تنظیمات ← به‌روزرسانی در دسترس است."),
             );
         }
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(target_os = "linux")]
+        self.play_focused_shortcut(ctx);
+        self.handle_tray(ctx);
+        self.advance(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
@@ -1371,6 +1426,18 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(32));
         }
     }
+}
+
+fn load_logo(ctx: &egui::Context) -> egui::TextureHandle {
+    let brand = crate::window_icon();
+    ctx.load_texture(
+        "meme-soundboard-logo",
+        egui::ColorImage::from_rgba_unmultiplied(
+            [brand.width as usize, brand.height as usize],
+            &brand.rgba,
+        ),
+        egui::TextureOptions::LINEAR,
+    )
 }
 
 impl Drop for App {

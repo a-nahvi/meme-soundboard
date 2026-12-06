@@ -305,30 +305,42 @@ impl App {
                     }
                 });
             });
-            #[cfg(windows)]
             design::muted(
                     ui,
                     language.text("Shortcuts work on the desktop and in other apps while Soundboard is running.", "تا وقتی برنامه باز است، میان‌برها روی دسکتاپ و در برنامه‌های دیگر هم کار می‌کنند."),
                 );
             #[cfg(target_os = "linux")]
-            design::muted(
-                ui,
-                if self
-                    .shortcuts
-                    .as_ref()
-                    .is_some_and(|keys| keys.focused_only())
+            if let Some(shortcuts) = &self.shortcuts
+                && let Some(status) = shortcuts.portal_status()
+            {
+                use crate::wayland_shortcuts::Status;
+                let hint = match status {
+                    Status::Pending => language.text(
+                        "Approve Soundboard’s shortcuts in your desktop dialog.",
+                        "میان‌برهای Soundboard را در پنجرهٔ تأیید دسکتاپ بپذیرید.",
+                    ),
+                    Status::Active => language.text(
+                        "Your desktop manages the approved global shortcuts.",
+                        "دسکتاپ میان‌برهای سراسری تأییدشده را مدیریت می‌کند.",
+                    ),
+                    Status::Unavailable => language.text(
+                        "Only focused shortcuts are available until your desktop approves global shortcuts.",
+                        "تا زمان تأیید دسکتاپ، میان‌برها با فوکوس روی Soundboard کار می‌کنند.",
+                    ),
+                };
+                design::muted(ui, hint);
+                if status != Status::Pending
+                    && ui
+                        .add(design::toolbar_button(
+                            language.text("Request global shortcuts", "درخواست میان‌برهای سراسری"),
+                            Icon::KEYBOARD,
+                            ButtonVariant::Outline,
+                        ))
+                        .clicked()
                 {
-                    language.text(
-                        "Shortcuts work while Soundboard is focused in this Wayland session.",
-                        "در این نشست Wayland، میان‌برها وقتی کار می‌کنند که پنجرهٔ Soundboard فعال باشد.",
-                    )
-                } else {
-                    language.text(
-                        "Global shortcuts work in X11 sessions while Soundboard is running.",
-                        "میان‌برهای سراسری در نشست X11 و در زمان اجرای برنامه کار می‌کنند.",
-                    )
-                },
-            );
+                    shortcuts.refresh_wayland_portal();
+                }
+            }
             if let Some(manager) = &self.shortcuts {
                 let (registered, triggered) = manager.status();
                 design::muted(
@@ -412,21 +424,12 @@ impl App {
                 design::set_mode(ui.ctx(), self.settings.appearance);
                 self.queue_settings_save(ui.ctx());
             }
-            #[cfg(windows)]
-            let tray_supported = true;
-            #[cfg(target_os = "linux")]
-            let tray_supported = self.tray_can_hide_window;
-            let mut enabled = self.settings.close_to_tray && tray_supported;
-            if ui
-                .add_enabled_ui(tray_supported, |ui| {
-                    switch_row(
-                        ui,
-                        language.text("Close to tray", "رفتن به ناحیهٔ اعلان هنگام بستن"),
-                        &mut enabled,
-                    )
-                })
-                .inner
-            {
+            let mut enabled = self.settings.close_to_tray;
+            if switch_row(
+                ui,
+                language.text("Close to tray", "رفتن به ناحیهٔ اعلان هنگام بستن"),
+                &mut enabled,
+            ) {
                 match self.tray.enable(enabled, language) {
                     Ok(()) => {
                         self.settings.close_to_tray = enabled;
@@ -440,15 +443,7 @@ impl App {
                     }
                 }
             }
-            if !tray_supported {
-                design::muted(
-                    ui,
-                    language.text(
-                        "Close to tray is available in X11 sessions.",
-                        "بستن به ناحیهٔ اعلان در نشست X11 در دسترس است.",
-                    ),
-                );
-            } else if self.settings.close_to_tray {
+            if self.settings.close_to_tray {
                 design::muted(
                     ui,
                     language.text(
