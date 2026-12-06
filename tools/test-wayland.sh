@@ -122,6 +122,10 @@ pids+=("$soundboard")
 wait_for grep -Eq 'xdg_surface[@#][0-9]+\.ack_configure' "$logs/app.log"
 wait_for test -s "$test_dir/tray"
 desktop_window=$(xwininfo -root -children | awk '$1 ~ /^0x/ && /1200x830/ {print $1; exit}')
+if [[ -z "$desktop_window" ]]; then
+    xdotool mousemove 550 350
+    desktop_window=$(xdotool getmouselocation --shell | sed -n 's/^WINDOW=//p')
+fi
 test -n "$desktop_window"
 timeout 3s xdotool windowfocus "$desktop_window"
 echo "Sent keyboard focus to the nested compositor window $desktop_window."
@@ -132,10 +136,11 @@ for _ in $(seq 1 24); do
     if grep -Fq 'Wayland global shortcuts active: 1' "$data/soundboard.log" 2>/dev/null; then break; fi
     scrot -o "$logs/approval.png"
     tesseract "$logs/approval.png" stdout --psm 11 tsv 2>/dev/null > "$logs/approval.tsv"
-    button=$(awk -F '\t' 'toupper($12) ~ /^(OK|ALLOW)$/ {print $7+int($9/2), $8+int($10/2); exit}' "$logs/approval.tsv")
+    button=$(awk -F '\t' 'toupper($12) ~ /^(OK|0K|ALLOW)$/ {print $7+int($9/2), $8+int($10/2); exit}' "$logs/approval.tsv")
     if [[ -n "$button" ]] && grep -iq 'Shortcuts' "$logs/approval.tsv"; then
         read -r x y <<< "$button"
         xdotool mousemove "$x" "$y" click 1
+        break
     fi
     sleep .35
 done
